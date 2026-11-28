@@ -521,12 +521,107 @@ async function renderGrowth() {
 // ---------------------------------------------------------------- Insights: Monthly / Exposure / Ratings
 async function renderInsights() {
   await loadPortfolio();
-  view.innerHTML = `<div class="seg" id="seg">${[["monthly", "Monthly"], ["exposure", "Exposure"], ["ratings", "Fund rating"]].map(([k, l]) => `<button class="${S.seg === k ? "on" : ""}" data-s="${k}">${l}</button>`).join("")}</div><div id="ins"></div>`;
+  view.innerHTML = `<div class="seg wrap" id="seg">${[["monthly", "Monthly"], ["exposure", "Exposure"], ["ratings", "Fund rating"], ["topfunds", "Top funds"], ["stockrate", "Rate stocks"]].map(([k, l]) => `<button class="${S.seg === k ? "on" : ""}" data-s="${k}">${l}</button>`).join("")}</div><div id="ins"></div>`;
   $("#seg").addEventListener("click", (e) => { const b = e.target.closest("button"); if (b) { S.seg = b.dataset.s; renderInsights(); } });
   const el = $("#ins");
   if (S.seg === "monthly") await renderMonthly(el);
   else if (S.seg === "exposure") await renderExposure(el);
+  else if (S.seg === "topfunds") await renderTopFunds(el);
+  else if (S.seg === "stockrate") await renderStockRate(el);
   else await renderRatings(el);
+}
+
+// ---------------------------------------------------------------- Top funds (whole market, your weights)
+const ls = { get: (k, d) => { try { return { ...d, ...JSON.parse(localStorage.getItem(k) || "{}") }; } catch (e) { return d; } }, set: (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) { /* */ } } };
+const TF = ls.get("topFunds", { cat: "flexi", plan: "D", min5y: true, n: 10 });
+const FUND_M = [["r5y", "5Y p.a."], ["r1y", "1Y"], ["r6m", "6M"], ["r3y", "3Y p.a."], ["excess", "vs index"]];
+const medal = (i) => ["🥇", "🥈", "🥉"][i - 1] || i;
+async function renderTopFunds(el, force = false) {
+  el.innerHTML = `<div class="card muted">Getting returns for every Large, Mid, Small and Flexi Cap fund…</div>`;
+  let d;
+  try { d = await feat.marketFunds(force); } catch (e) { el.innerHTML = `<div class="card"><div class="banner">${esc(e.message)}</div></div>`; return; }
+  if (S.tab !== "insights" || S.seg !== "topfunds") return;
+  const ix = Object.fromEntries(d.fields.map((f, i) => [f, i]));
+  const held = new Set((await data.getPortfolio({})).holdings.filter((h) => h.kind === "mf" && h.units > 1e-9).map((h) => h.symbol));
+  const draw = () => {
+    const b = d.bench[TF.cat] || {};
+    let rows = d.funds.filter((f) => f[ix.cat] === TF.cat && f[ix.plan] === TF.plan).map((f) => ({ code: f[ix.code], name: f[ix.name], amc: d.amcs[f[ix.amc]] || "",
+      r6m: f[ix.r6m], r1y: f[ix.r1y], r3y: f[ix.r3y], r5y: f[ix.r5y] }));
+    if (TF.min5y) rows = rows.filter((r) => r.r5y != null);
+    rows.forEach((r) => { r.excess = r.r3y != null && b.r3y != null ? r.r3y - b.r3y : null; });
+    feat.rankBy(rows, FUND_M, S.weights, S.missing);
+    const n = Math.min(TF.n, Math.ceil(rows.length / 2));
+    const card = (x) => `<div class="card rate ${held.has(x.code) ? "mine" : ""}">
+      <div class="rhead"><span class="medal">${medal(x.pos)}</span><div class="grow"><div class="nm">${esc(x.name.replace(/\s*-\s*(Direct|Regular).*$/i, ""))}</div>
+        <div class="sub">${held.has(x.code) ? `<span class="tag mine">You hold this</span> ` : ""}#${x.pos} of ${rows.length}</div></div>
+        <div class="score">${x.score.toFixed(0)}<div class="sub">${(x.sp * 100).toFixed(0)}%</div></div></div>
+      <div class="scorebar"><span style="width:${(x.sp * 100).toFixed(1)}%"></span></div>
+      <div class="metrics">${FUND_M.map(([k, l]) => `<div><div class="k">${l}</div><div class="${cls(x[k])}">${x[k] == null ? "—" : pct(x[k])}</div></div>`).join("")}</div></div>`;
+    el.innerHTML = `<div class="card">
+        <div class="chips" id="tfCat">${Object.entries(d.cats).map(([k, l]) => `<button class="${TF.cat === k ? "on" : ""}" data-c="${k}">${esc(l)}</button>`).join("")}</div>
+        <div class="chips" id="tfPlan"><button class="${TF.plan === "D" ? "on" : ""}" data-p="D">Direct</button><button class="${TF.plan === "R" ? "on" : ""}" data-p="R">Regular</button></div>
+        <label class="inl"><input type="checkbox" id="tfMin" ${TF.min5y ? "checked" : ""}> Only funds with 5+ years of history</label>
+        <p class="muted small">${rows.length} ${TF.plan === "D" ? "Direct" : "Regular"} growth plans ranked with your “Fund rating” weights (5Y×${S.weights.r5y}, 1Y×${S.weights.r1y}, 6M×${S.weights.r6m}, 3Y×${S.weights.r3y}, vs index×${S.weights.excess}).
+          vs index = 3Y return minus ${esc(b.name || "the index")} (${pct(b.r3y)} p.a.). Returns as of ${fmtDate(d.as_of)}.</p></div>
+      <h3 class="sect">Top ${n}</h3>${rows.slice(0, n).map(card).join("") || `<div class="card muted">No funds.</div>`}
+      <h3 class="sect">Bottom ${n}</h3>${rows.slice(-n).map(card).join("")}
+      <p class="muted small" style="padding:0 4px">Debt, hybrid and arbitrage funds are left out. Past returns don't guarantee future returns. Change the weights in “Fund rating”.</p>`;
+    $("#tfCat").addEventListener("click", (e) => { const t = e.target.closest("button"); if (t) { TF.cat = t.dataset.c; ls.set("topFunds", TF); draw(); window.scrollTo(0, 0); } });
+    $("#tfPlan").addEventListener("click", (e) => { const t = e.target.closest("button"); if (t) { TF.plan = t.dataset.p; ls.set("topFunds", TF); draw(); } });
+    $("#tfMin").addEventListener("change", (e) => { TF.min5y = e.target.checked; ls.set("topFunds", TF); draw(); });
+  };
+  draw();
+}
+
+// ---------------------------------------------------------------- Rate my stocks
+const STOCK_M = [["r5y", "5Y p.a."], ["r3y", "3Y p.a."], ["r1y", "1Y"], ["r6m", "6M"], ["r3m", "3M"], ["inst", "FII+DII Δ"]];
+const SR = ls.get("stockRate", { weights: { r5y: 5, r3y: 2, r1y: 4, r6m: 3, r3m: 2, inst: 2 }, missing: "zero", filter: false, who: "either", x: 0.5 });
+async function renderStockRate(el, force = false) {
+  el.innerHTML = `<div class="card muted">Getting 5 years of prices${mk.NATIVE ? " and NSE shareholding filings" : ""} for your stocks… (about a minute the first time)</div>`;
+  const d = await feat.stockRatings((await data.getPortfolio({})).holdings, force);
+  if (S.tab !== "insights" || S.seg !== "stockrate") return;
+  if (!d.stocks.length) { el.innerHTML = `<div class="card muted">No stocks to rate.</div>`; return; }
+  const dl = (a, b) => (a != null && b != null ? +(a - b).toFixed(2) : null);
+  const pp = (v) => (v == null ? "—" : `${v > 0 ? "+" : ""}${v.toFixed(2)} pts`);
+  const draw = () => {
+    const metrics = d.holdingsData ? STOCK_M : STOCK_M.slice(0, 5);
+    const rows = d.stocks.map((s) => { const dF = dl(s.fii, s.fii_prev), dD = dl(s.dii, s.dii_prev); return { ...s, dF, dD, inst: dF != null && dD != null ? +(dF + dD).toFixed(2) : null }; });
+    feat.rankBy(rows, metrics, SR.weights, SR.missing);
+    const x = +SR.x || 0;
+    const pass = (r) => SR.who === "fii" ? r.dF != null && r.dF >= x : SR.who === "dii" ? r.dD != null && r.dD >= x
+      : SR.who === "both" ? r.dF != null && r.dD != null && r.dF >= x && r.dD >= x : SR.who === "sum" ? r.inst != null && r.inst >= x
+      : (r.dF != null && r.dF >= x) || (r.dD != null && r.dD >= x);
+    const shown = SR.filter && d.holdingsData ? rows.filter(pass) : rows;
+    const q = rows.find((r) => r.q);
+    el.innerHTML = `<div class="card"><h3>Your weights</h3>
+        <div class="weights">${metrics.map(([k, l]) => `<label>${l}<input type="number" min="0" step="1" inputmode="numeric" data-w="${k}" value="${SR.weights[k]}"></label>`).join("")}</div>
+        <p class="muted small">Each stock is ranked against your other stocks: worst = 1 point, best = as many points as stocks. Score = Σ weight × points.
+          3M/6M/1Y absolute, 3Y/5Y annualised.${d.approx ? " (Website: from month-end prices, so 3M and 6M are approximate.)" : ""}</p>
+        ${d.holdingsData ? `<h3>FII / DII filter</h3>
+          <label class="inl"><input type="checkbox" id="srF" ${SR.filter ? "checked" : ""}> Only stocks where</label>
+          <div class="inl"><select id="srWho">${[["either", "FII or DII"], ["fii", "FII"], ["dii", "DII"], ["both", "both FII and DII"], ["sum", "FII + DII together"]].map(([v, l]) => `<option value="${v}" ${SR.who === v ? "selected" : ""}>${l}</option>`).join("")}</select>
+            rose by ≥ <input id="srX" type="number" step="0.1" inputmode="decimal" value="${SR.x}" style="width:70px"> pts</div>
+          <p class="muted small">FII = foreign institutions, DII = domestic institutions (mutual funds, insurers, banks). Change in percentage points of the company's shares${q ? `, ${esc(q.q)} vs ${esc(q.q_prev)}` : ""} (NSE filings).
+            ${SR.filter ? `<b>${shown.length} of ${rows.length} stocks match.</b>` : ""}</p>`
+          : `<p class="muted small">FII / DII holding changes are only in the Android app (NSE doesn't allow websites to read them).</p>`}</div>
+      ${shown.map((r) => `<div class="card rate ${r.pos <= 3 ? "top" : ""}">
+        <div class="rhead"><span class="medal">${medal(r.pos)}</span><div class="grow"><div class="nm">${esc(r.name.split(" - ")[0])}</div><div class="sub">${esc(r.symbol)} · ${inr(r.value)}</div></div>
+          <div class="score">${r.score.toFixed(0)}<div class="sub">${(r.sp * 100).toFixed(0)}%</div></div></div>
+        <div class="scorebar"><span style="width:${(r.sp * 100).toFixed(1)}%"></span></div>
+        <div class="metrics">${STOCK_M.slice(0, 5).map(([k, l]) => `<div><div class="k">${l}</div><div class="${cls(r[k])}">${r[k] == null ? "—" : pct(r[k])}</div><div class="sub">${r[k] == null ? "" : `#${r.rank[k]}/${r.of[k]}`}</div></div>`).join("")}</div>
+        ${d.holdingsData ? `<div class="metrics">
+          <div><div class="k">FII</div><div>${r.fii == null ? "—" : r.fii.toFixed(2) + "%"}</div><div class="sub ${cls(r.dF)}">${pp(r.dF)}</div></div>
+          <div><div class="k">DII</div><div>${r.dii == null ? "—" : r.dii.toFixed(2) + "%"}</div><div class="sub ${cls(r.dD)}">${pp(r.dD)}</div></div>
+          <div><div class="k">FII+DII Δ</div><div class="${cls(r.inst)}">${pp(r.inst)}</div><div class="sub">${r.inst == null ? (r.symbol.endsWith(".BO") ? "BSE only" : "no filing") : `#${r.rank.inst}/${r.of.inst}`}</div></div></div>` : ""}
+      </div>`).join("") || `<div class="card muted">No stock matches the filter.</div>`}
+      <p class="muted small" style="padding:0 4px">A ranking of past numbers, not a recommendation. <a href="#" id="srRe">Refresh data</a></p>`;
+    el.querySelectorAll("[data-w]").forEach((inp) => inp.addEventListener("change", () => { SR.weights[inp.dataset.w] = Math.max(0, +inp.value || 0); ls.set("stockRate", SR); draw(); }));
+    $("#srF")?.addEventListener("change", (e) => { SR.filter = e.target.checked; ls.set("stockRate", SR); draw(); });
+    $("#srWho")?.addEventListener("change", (e) => { SR.who = e.target.value; SR.filter = true; ls.set("stockRate", SR); draw(); });
+    $("#srX")?.addEventListener("change", (e) => { SR.x = +e.target.value || 0; SR.filter = true; ls.set("stockRate", SR); draw(); });
+    $("#srRe").addEventListener("click", (e) => { e.preventDefault(); renderStockRate(el, true); });
+  };
+  draw();
 }
 
 async function renderMonthly(el) {

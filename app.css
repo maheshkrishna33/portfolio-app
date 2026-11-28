@@ -184,3 +184,11 @@ input, select { font: inherit; font-size: 16px; color: var(--text); background: 
 /* on/off switch */
 .switch { display: inline-flex; align-items: center; gap: 6px; font-weight: 600; white-space: nowrap; }
 .switch input { width: 22px; height: 22px; accent-color: var(--accent); }
+
+/* Top funds / Rate stocks */
+.seg.wrap button { font-size: 13px; padding: 8px 4px; }
+#tfCat, #tfPlan { display: flex; flex-wrap: wrap; margin: 0 6px 8px 0; }
+h3.sect { margin: 16px 4px 8px; font-size: 13px; color: var(--muted); text-transform: uppercase; letter-spacing: .05em; }
+.card.rate.mine { box-shadow: inset 3px 0 0 var(--accent); }
+.tag.mine { background: var(--accent); color: var(--accent-ink); }
+.card.rate .metrics + .metrics { margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--line); grid-template-columns: repeat(3, 1fr); }

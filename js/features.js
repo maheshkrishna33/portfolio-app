@@ -1,6 +1,7 @@
 // Growth, Monthly, Exposure, Tax-free harvest and Fund ratings — same logic as the PC app.
 import * as db from "./db.js";
 import * as mk from "./market.js";
+import * as direct from "./direct.js";
 import { EPS, sortTx } from "./calc.js";
 import { todayIST } from "./util.js";
 
@@ -334,6 +335,76 @@ export async function perfReturns(holdings) {
   const merged = Object.fromEntries(Object.entries({ ...cache, ...fresh }).filter(([k]) => (k.split(":")[2] || "") >= weekAgo));
   await db.kvSet("perf_cache", merged);
   return out;
+}
+
+// ---------------------------------------------------------------- ranking helpers (Top funds / Rate stocks)
+/** Rank rows on several measures: worst = 1 point, best = n (ties share); score = Σ weight × points */
+export function rankBy(rows, metrics, weights, missing) {
+  rows.forEach((r) => { r.pts = {}; r.rank = {}; r.of = {}; });
+  for (const [k] of metrics) {
+    const have = rows.filter((r) => r[k] != null).sort((a, b) => a[k] - b[k]), m = have.length;
+    for (let i = 0; i < m;) { let j = i; while (j + 1 < m && have[j + 1][k] === have[i][k]) j++; for (let x = i; x <= j; x++) { have[x].pts[k] = (i + j + 2) / 2; have[x].rank[k] = m - j; have[x].of[k] = m; } i = j + 1; }
+    rows.filter((r) => r[k] == null).forEach((r) => { r.pts[k] = missing === "zero" ? 0 : (m + 1) / 2; });
+  }
+  const max = metrics.reduce((a, [k]) => a + (weights[k] || 0) * rows.length, 0) || 1;
+  rows.forEach((r) => { r.score = metrics.reduce((a, [k]) => a + (weights[k] || 0) * r.pts[k], 0); r.sp = r.score / max; });
+  rows.sort((a, b) => b.score - a.score || (b.r5y ?? -9) - (a.r5y ?? -9));
+  rows.forEach((r, i) => (r.pos = i + 1));
+  return rows;
+}
+
+/** Returns of every Large / Mid / Small / Flexi Cap growth plan (published daily with the website) */
+export async function marketFunds(force = false) {
+  const c = await db.kvGet("fundrank");
+  if (!force && c && Date.now() - c.t < 6 * 3600e3) return c.d;
+  try {
+    const url = mk.NATIVE ? "https://maheshkrishna33.github.io/portfolio-app/data/fundrank.json" : "./data/fundrank.json";
+    const r = await fetch(`${url}?t=${Math.floor(Date.now() / 3600e3)}`, { cache: "no-cache" });
+    if (!r.ok) throw new Error(`HTTP ${r.status}`);
+    const d = await r.json();
+    await db.kvSet("fundrank", { t: Date.now(), d });
+    return d;
+  } catch (e) {
+    if (c) return c.d;  // offline: last copy
+    throw new Error("Couldn't download the fund list (" + (e.message || e) + "). Check the internet and try again.");
+  }
+}
+
+/** Price returns (3M, 6M, 1Y absolute; 3Y, 5Y annualised) + FII / DII holding (Android app) for each stock you hold */
+export async function stockRatings(holdings, force = false) {
+  const stocks = holdings.filter((h) => h.kind === "stock" && h.units > EPS && h.symbol && h.price != null);
+  const key = "stockrate:" + stocks.map((h) => `${h.symbol}@${h.price_date}`).sort().join(",");
+  const c = await db.kvGet("stockrate");
+  if (!force && c && c.key === key && Date.now() - c.t < 6 * 3600e3) return c.d;
+  const P = [["r3m", 0, 3], ["r6m", 0, 6], ["r1y", 1, 0], ["r3y", 3, 0], ["r5y", 5, 0]];
+  const out = [];
+  const one = async (h) => {
+    const r = { id: h.id, name: h.name, symbol: h.symbol, value: h.value };
+    try {
+      if (mk.NATIVE) {
+        const pts = await direct.dailyCloses(h.symbol, "6y");  // ascending [[iso, close]]
+        r.since = pts[0]?.[0] || null;
+        for (const [k, y, m] of P) {
+          const target = minus(h.price_date, y, m);
+          if (!pts.length || pts[0][0] > addDays(target, 7)) { r[k] = null; continue; }
+          const then = (mk.navOn(pts, target) || pts[0])[1], span = y + m / 12;
+          r[k] = span > 1 ? (h.price / then) ** (1 / span) - 1 : h.price / then - 1;
+        }
+      } else {  // website: month-end closes (approximate for 3M / 6M)
+        for (const [k, y, m] of P) {
+          const p = await mk.stockPriceOn(h.symbol, minus(h.price_date, y, m));
+          const span = y + m / 12;
+          r[k] = p?.price ? (span > 1 ? (h.price / p.price) ** (1 / span) - 1 : h.price / p.price - 1) : null;
+        }
+      }
+    } catch (e) { /* leave unknown */ }
+    if (mk.NATIVE) { try { Object.assign(r, (await direct.shareholding(h.symbol)) || {}); } catch (e) { /* no filing */ } }
+    out.push(r);
+  };
+  for (let i = 0; i < stocks.length; i += 4) await Promise.all(stocks.slice(i, i + 4).map(one));
+  const d = { stocks: out, approx: !mk.NATIVE, holdingsData: mk.NATIVE, computed: new Date().toISOString() };
+  await db.kvSet("stockrate", { t: Date.now(), key, d });
+  return d;
 }
 
 export async function setBenchmark(id, key) { const ov = (await db.kvGet("bench_overrides")) || {}; ov[id] = key; await db.kvSet("bench_overrides", ov); }

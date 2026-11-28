@@ -214,6 +214,48 @@ export async function monthlyCloses(sym) {
   return out;
 }
 
+/** Daily closes for a range ("6y") -> [[iso, close]] ascending, split-adjusted */
+export async function dailyCloses(sym, range = "6y") {
+  const js = await json(`${YAHOO}${encodeURIComponent(sym)}?range=${range}&interval=1d`);
+  const r = js.chart?.result?.[0];
+  return (r?.timestamp || []).map((t, i) => [istDate(t), r.indicators?.quote?.[0]?.close?.[i]]).filter((p) => p[1] != null);
+}
+
+/** FII / DII holding (% of shares) in the latest two quarterly shareholding filings on NSE.
+ *  -> {fii, dii, fii_prev, dii_prev, q, q_prev} or null (BSE-only stock / no filing).
+ *  Filings never change, so each one is read once and kept on the phone. */
+const NSE_HDR = { ...UA, Referer: "https://www.nseindia.com/" };
+let nseReady = 0;
+export async function shareholding(sym) {
+  if (!sym.endsWith(".NS")) return null;
+  const { kvGet, kvSet } = await import("./db.js");
+  if (Date.now() - nseReady > 20 * 60e3) { try { await fetch("https://www.nseindia.com/", { headers: NSE_HDR }); nseReady = Date.now(); } catch (e) { /* try anyway */ } }
+  const r = await fetch(`https://www.nseindia.com/api/corporate-share-holdings-master?index=equities&symbol=${encodeURIComponent(sym.slice(0, -3))}`, { headers: NSE_HDR });
+  if (!r.ok) return null;
+  const rows = await r.json();
+  const MON = { JAN: 1, FEB: 2, MAR: 3, APR: 4, MAY: 5, JUN: 6, JUL: 7, AUG: 8, SEP: 9, OCT: 10, NOV: 11, DEC: 12 };
+  const seen = new Set(), q = [];
+  for (const x of rows || []) {
+    const d = String(x.date || "").toUpperCase();
+    if (!/^(31-MAR|30-JUN|30-SEP|31-DEC)-\d{4}$/.test(d) || seen.has(d) || !x.xbrl) continue;
+    seen.add(d);
+    const [dd, mon, yy] = d.split("-");
+    q.push({ key: `${yy}-${String(MON[mon]).padStart(2, "0")}`, label: `${mon[0]}${mon.slice(1).toLowerCase()} ${yy}`, url: x.xbrl });
+  }
+  q.sort((a, b) => (a.key < b.key ? 1 : -1));
+  if (q.length < 2) return null;
+  const cache = (await kvGet("shp_cache")) || {};
+  const pct = (xml, ctx) => { const m = xml.match(new RegExp(`<in-bse-shp:ShareholdingAsAPercentageOfTotalNumberOfShares\\b[^>]*contextRef="${ctx}"[^>]*>([^<]+)<`)); return m ? +(+m[1] * 100).toFixed(2) : null; };
+  const filing = async (url) => {
+    if (cache[url]) return cache[url];
+    const x = await (await fetch(url, { headers: NSE_HDR })).text();
+    return (cache[url] = [pct(x, "InstitutionsForeign_ContextI"), pct(x, "InstitutionsDomestic_ContextI")]);
+  };
+  const [a, b] = [await filing(q[0].url), await filing(q[1].url)];
+  await kvSet("shp_cache", cache);
+  return { fii: a[0], dii: a[1], fii_prev: b[0], dii_prev: b[1], q: q[0].label, q_prev: q[1].label };
+}
+
 /** Exact closing price on (or just before) a date */
 export async function closeOn(sym, date) {
   const t = Math.floor(Date.parse(date + "T00:00:00Z") / 1000);
