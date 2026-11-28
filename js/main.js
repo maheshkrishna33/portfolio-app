@@ -67,6 +67,22 @@ function priceWarnings(holdings) {
   return out.length ? `<div class="banner">⚠ ${out.join("<br>⚠ ")}</div>` : "";
 }
 
+// ---------------------------------------------------------------- "NAVs are out" notification (Android app)
+// The background check (NavWorker in the Android project) needs to know which funds you hold and
+// the NAVs you've already seen. Only scheme codes, units and NAVs are kept, on this phone.
+const NW = mk.NATIVE ? window.Capacitor.Plugins.NavWatch : null;
+async function navNotifyOn() { const v = await db.kvGet("navNotify"); return v !== false; }
+async function syncNavWatch() {
+  if (!NW) return;
+  try {
+    const p = await data.getPortfolio({});
+    const funds = {};
+    for (const h of p.holdings) if (h.kind === "mf" && h.symbol && h.units > 1e-9)
+      funds[h.symbol] = [h.units, h.price ?? 0, h.price_date || "", h.prev_close ?? 0];
+    await NW.sync({ enabled: await navNotifyOn(), funds });
+  } catch (e) { /* older app version without the background check */ }
+}
+
 async function refresh({ force = false, quiet = false, manual = false } = {}) {
   const btn = $("#refreshBtn");
   btn.classList.add("spin");
@@ -77,7 +93,8 @@ async function refresh({ force = false, quiet = false, manual = false } = {}) {
     const n = await alerts.check(pAll);
     if (n) toast(`${n} new alert${n > 1 ? "s" : ""} — see More › Alerts`);
     else if (!quiet) toast(online ? "Prices up to date" : "Offline — showing saved prices");
-    mk.backfillPrevNavs().then(() => { if (S.tab === "home" && !sheets.length) render(); });
+    mk.backfillPrevNavs().then(() => { syncNavWatch(); if (S.tab === "home" && !sheets.length) render(); });
+    syncNavWatch();
     updateInfo(meta);
   } catch (e) {
     if (!quiet) toast(e.message, 4000);
@@ -659,6 +676,9 @@ async function renderMore() {
     <div class="card"><h3>Settings</h3>
       <div class="kv"><span>Theme</span><button class="btn small" id="mTheme">${document.documentElement.dataset.theme === "light" ? "Switch to black" : "Switch to light"}</button></div>
       <div class="kv"><span>Phone notifications</span>${perm === "granted" ? "<b class='up'>On</b>" : perm === "unsupported" ? "<span class='muted small'>Add the app to your Home Screen first</span>" : `<button class="btn small" id="mNotif">Turn on</button>`}</div>
+      ${NW ? `<div class="kv"><span>Notify me when fund NAVs are out<br><span class="muted small">Checks AMFI every ~30 min in the evening, even when the app is closed</span></span>
+        <label class="switch"><input type="checkbox" id="mNav" ${(await navNotifyOn()) ? "checked" : ""}> <span>${(await navNotifyOn()) ? "On" : "Off"}</span></label></div>
+        <button class="btn small" id="mNavTest">Send a test now</button>` : ""}
     </div>
     <div class="card"><h3>Market data</h3>
       <div class="kv"><span>Stock closing prices</span><b>${fmtDate(meta?.trade_dates?.NSE)}</b></div>
@@ -686,6 +706,17 @@ async function renderMore() {
     const ok = LN ? (await LN.requestPermissions()).display === "granted" : (await Notification.requestPermission()) === "granted";
     toast(ok ? "Notifications on" : "Notifications not allowed"); renderMore();
   });
+  $("#mNav")?.addEventListener("change", async (e) => {
+    await db.kvSet("navNotify", e.target.checked);
+    if (e.target.checked && LN) await LN.requestPermissions().catch(() => {});
+    await syncNavWatch();
+    toast(e.target.checked ? "You'll be notified when NAVs are out" : "NAV notifications off"); renderMore();
+  });
+  $("#mNavTest")?.addEventListener("click", async () => {
+    if (LN && (await LN.requestPermissions()).display !== "granted") { toast("Allow notifications for Portfolio in phone Settings first", 5000); return; }
+    await syncNavWatch(); await NW.checkNow();
+    toast("Checking AMFI… a notification with your funds' latest NAVs will appear in a few seconds", 6000);
+  });
   $("#mForce").onclick = () => refresh({ force: true });
   $("#mDiag")?.addEventListener("click", async (e) => {
     e.target.disabled = true; e.target.textContent = "Testing… (up to a minute)";
@@ -712,6 +743,7 @@ async function applyImport(rows, sourceLabel) {
   const r = await data.importRows(rows, replace);
   if (mk.NATIVE) { await mk.invalidateQuotes(); try { await mk.ensureMarket(); marketOk = true; } catch (e) { marketOk = false; } }
   await mk.applyPrices();
+  syncNavWatch();
   updateInfo();
   const review = marketOk && mk.hasFundList() ? r.review.length : 0;
   toast(`${r.mode === "replace" ? "Loaded" : "Added"} ${r.added} transactions (${r.created} holdings)${r.skipped ? `, ${r.skipped} duplicates skipped` : ""}` +

@@ -180,3 +180,7 @@ input, select { font: inherit; font-size: 16px; color: var(--text); background: 
 /* current market price */
 .cmp { color: #ffd54a; font-weight: 600; }
 :root[data-theme="light"] .cmp { color: #8a6a00; }
+
+/* on/off switch */
+.switch { display: inline-flex; align-items: center; gap: 6px; font-weight: 600; white-space: nowrap; }
+.switch input { width: 22px; height: 22px; accent-color: var(--accent); }
