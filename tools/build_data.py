@@ -309,6 +309,83 @@ def update_nav_store(amfi, store_dir, out_dir, limit=6000):
     log(f"  NAV history: {n} funds published" + (f", {partial} with latest NAV only (retry next run)" if partial else ""))
 
 
+# ---------------------------------------------------------------- market-wide fund ranking
+# Every Growth plan in these SEBI categories, with point-to-point returns, so the app can rank the
+# whole market with the user's own weights (the weighting is done on the phone / PC).
+RANK_CATS = {"large": "Large Cap Fund", "mid": "Mid Cap Fund", "small": "Small Cap Fund", "flexi": "Flexi Cap Fund"}
+RANK_BENCH = {  # category -> benchmark, tracked through Direct-Growth index funds (dividends included)
+    "large": ("Nifty 100", ["147666"]), "mid": ("Nifty Midcap 150", ["147622"]),
+    "small": ("Nifty Smallcap 250", ["147623"]), "flexi": ("Nifty 500", ["147625"]),
+}
+RANK_PERIODS = (("r6m", 0, 6), ("r1y", 1, 0), ("r3y", 3, 0), ("r5y", 5, 0))
+
+
+def _minus(d: dt.date, years: int, months: int) -> dt.date:
+    m, y = d.month - months, d.year - years
+    while m <= 0:
+        m += 12
+        y -= 1
+    for day in (d.day, 30, 29, 28):
+        try:
+            return dt.date(y, m, day)
+        except ValueError:
+            continue
+    raise ValueError(d)
+
+
+def period_returns(pts):
+    """pts ascending [[iso, nav]] -> {r6m, r1y (absolute), r3y, r5y (annualised)}"""
+    out = {}
+    if not pts:
+        return out
+    end = dt.date.fromisoformat(pts[-1][0])
+    dates = [p[0] for p in pts]
+    import bisect
+    for key, yrs, mos in RANK_PERIODS:
+        target = _minus(end, yrs, mos)
+        if dates[0] > (target + dt.timedelta(days=7)).isoformat():
+            out[key] = None
+            continue
+        i = max(0, bisect.bisect_right(dates, target.isoformat()) - 1)
+        then, span = pts[i][1], yrs + mos / 12
+        out[key] = round((pts[-1][1] / then) ** (1 / span) - 1 if span > 1 else pts[-1][1] / then - 1, 5) if then else None
+    return out
+
+
+def build_fundrank(amfi, store_dir):
+    cat_key = {}
+    for i, c in enumerate(amfi["cats"]):
+        for k, label in RANK_CATS.items():
+            if re.fullmatch(rf"Equity Schemes? - {label}", re.sub(r"\s+", " ", c)):  # exact: not "Large & Mid Cap Fund"
+                cat_key[i] = k
+    rows, as_of = [], ""
+    for s in amfi["s"]:
+        code, name, nav, prev, d, ci, ai = s
+        k = cat_key.get(ci)
+        if not k or NON_GROWTH.search(name):
+            continue
+        p = os.path.join(store_dir, code + ".json")
+        if not os.path.exists(p):
+            continue
+        with open(p) as f:
+            r = period_returns(json.load(f))
+        as_of = max(as_of, d)
+        plan = "D" if re.search(r"\bdirect\b", name, re.I) else "R"
+        rows.append([code, name, k, plan, ai, r.get("r6m"), r.get("r1y"), r.get("r3y"), r.get("r5y")])
+    bench = {}
+    for k, (bname, codes) in RANK_BENCH.items():
+        parts = []
+        for c in codes:
+            p = os.path.join(store_dir, c + ".json")
+            if os.path.exists(p):
+                with open(p) as f:
+                    parts.append(period_returns(json.load(f)))
+        bench[k] = {"name": bname, **{key: (parts[0].get(key) if parts else None) for key, _, _ in RANK_PERIODS}}
+    log(f"  Fund ranking: {len(rows)} large/mid/small/flexi cap growth plans")
+    return {"as_of": as_of, "fields": ["code", "name", "cat", "plan", "amc", "r6m", "r1y", "r3y", "r5y"],
+            "cats": {k: v.replace(" Fund", "") for k, v in RANK_CATS.items()}, "amcs": amfi["amcs"], "bench": bench, "funds": rows}
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", required=True)
@@ -331,6 +408,12 @@ def main():
             update_nav_store(amfi, a.nav_store, os.path.join(a.out, "nav"))
         except Exception as e:
             errors.append(f"NAV history: {e}")
+    fundrank = None
+    if amfi:
+        try:
+            fundrank = build_fundrank(amfi, a.nav_store)
+        except Exception as e:
+            errors.append(f"fund ranking: {e}")
     log("Stocks…")
     prev_stocks = load_prev(a.prev_url, "stocks.json")
     try:
@@ -348,6 +431,8 @@ def main():
     if stocks:
         stocks["dates"] = trade_dates
     files = {"amfi.json": amfi, "stocks.json": stocks, "indices.json": indices, "monthly.json": monthly}
+    if fundrank:
+        files["fundrank.json"] = fundrank
     for name, obj in files.items():
         if obj is None:
             errors.append(f"{name} missing")
