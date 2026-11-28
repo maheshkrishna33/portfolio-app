@@ -384,7 +384,7 @@
           <p class="an-note"><b>${base.data.stocks.length}</b> companies cleared steps 1 and 2. <b>${res.picks.length}</b> also scored ${A().SUGGEST.good}+ out of 100 after price and people (${strongN} at ${A().SUGGEST.strong}+).
             ${res.pricey.length} good businesses are left out because the price is too high right now${res.blocked.length ? `, ${res.blocked.length} because of promoter pledges` : ""}.</p>
           <div class="an-ctl an-chips" id="sgCap">${[["all", "All sizes"], ...Object.entries(CAPL)].map(([k, l]) => `<button class="${st.cap === k ? "on" : ""}" data-cap="${k}">${l}</button>`).join("")}</div>
-          <div class="an-ctl"><label><select id="sgTier"><option value="good" ${st.tier === "good" ? "selected" : ""}>Strong + worth a look</option><option value="strong" ${st.tier === "strong" ? "selected" : ""}>Strong candidates only</option></select></label>
+          <div class="an-ctl"><label><select id="sgTier"><option value="good" ${st.tier === "good" ? "selected" : ""}>All suggestions</option><option value="strong" ${st.tier === "strong" ? "selected" : ""}>Strong only</option></select></label>
             <label class="an-chk"><input type="checkbox" id="sgMulti" ${st.multi ? "checked" : ""}> Only 🚀 multibagger profile</label>
             <label class="an-chk"><input type="checkbox" id="sgHeld" ${st.hideHeld ? "checked" : ""}> Hide stocks I own</label></div>
           ${shpState === "loading" ? `<p class="an-note">Reading the latest shareholding filings from NSE…</p>` : shpState === "none" ? `<p class="an-note">${Object.keys(shp).length ? `FII / DII / promoter figures are from the shareholding filings read when the list was built (${esc(base.data.built || "")}).`
