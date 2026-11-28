@@ -120,7 +120,9 @@ def build_amfi(prev):
                 amc_i = amcs.index(line)
     if len(out) < 1000:
         raise RuntimeError(f"AMFI file looks wrong ({len(out)} schemes)")
-    nav_date = max(s[4] for s in out)
+    # newest NAV date, ignoring the odd scheme AMFI lists with a future date
+    today = dt.datetime.now(IST).date().isoformat()
+    nav_date = max((s[4] for s in out if s[4] <= today), default=max(s[4] for s in out))
     log(f"  AMFI: {len(out)} live schemes, latest NAV date {nav_date}")
     return {"fields": ["code", "name", "nav", "prev", "date", "cat", "amc"], "cats": cats, "amcs": amcs, "s": out}, nav_date
 

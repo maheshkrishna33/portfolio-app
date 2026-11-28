@@ -49,10 +49,15 @@ const MON = { Jan: "01", Feb: "02", Mar: "03", Apr: "04", May: "05", Jun: "06", 
 
 /** Backup: yesterday-evening copy of AMFI's NAVs published by the web version's daily job */
 const MIRROR = "https://maheshkrishna33.github.io/portfolio-app/data/amfi.json";
+/** Newest NAV date, ignoring the odd scheme AMFI lists with a future date */
+const newestDate = (s) => {
+  const today = new Date(Date.now() + 330 * 60000).toISOString().slice(0, 10);
+  return s.reduce((m, x) => (x[4] > m && x[4] <= today ? x[4] : m), "") || s.reduce((m, x) => (x[4] > m ? x[4] : m), "");
+};
 export async function amfiMirror() {
   const a = JSON.parse(await text(MIRROR + "?t=" + Date.now(), 120000));
   if (!a?.s?.length) throw new Error("backup copy is empty");
-  return { cats: a.cats, amcs: a.amcs, s: a.s, nav_date: a.nav_date || a.s.reduce((m, s) => (s[4] > m ? s[4] : m), ""), source: "backup copy" };
+  return { cats: a.cats, amcs: a.amcs, s: a.s, nav_date: newestDate(a.s), source: "backup copy" };
 }
 
 /** Funds whose name matches (online search at mfapi.in) — used when the full NAV list isn't available */
@@ -115,7 +120,7 @@ export async function amfi(prev) {
     }
   }
   if (out.length < 1000) throw new Error("AMFI NAV file looks incomplete");
-  return { cats, amcs, s: out, nav_date: out.reduce((m, s) => (s[4] > m ? s[4] : m), "") };
+  return { cats, amcs, s: out, nav_date: newestDate(out) };
 }
 
 /** Names of every NSE and BSE stock (for search), with BSE closing prices when available */

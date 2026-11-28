@@ -5,12 +5,13 @@ on:
     branches: [main]
   workflow_dispatch:
   schedule:
-    # Times are UTC. 13:45 UTC = 7:15 pm IST (stock closing prices are out)
-    - cron: "45 13 * * 1-5"
-    # 17:45 UTC = 11:15 pm IST (most fund NAVs are out)
-    - cron: "45 17 * * 1-5"
-    # 03:00 UTC = 8:30 am IST (late NAVs, weekends)
-    - cron: "0 3 * * *"
+    # Times are UTC (IST = UTC + 5:30). GitHub often starts scheduled runs late (hours, at busy
+    # times) and sometimes skips them, so run every 30 min through the evening/night instead of
+    # relying on one run: 13:17-19:47 UTC = 6:47 pm-1:17 am IST, Mon-Fri. Odd minutes avoid the
+    # top-of-the-hour rush that makes delays worse.
+    - cron: "17,47 13-19 * * 1-5"
+    # Mornings (late NAVs) and weekends
+    - cron: "17 2,5 * * *"
 
 permissions:
   contents: read
@@ -26,7 +27,7 @@ jobs:
     runs-on: ubuntu-latest
     environment:
       name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
+      url: ${{ steps.deploy1.outputs.page_url || steps.deployment.outputs.page_url }}
     steps:
       - uses: actions/checkout@v4
 
@@ -68,5 +69,12 @@ jobs:
       - uses: actions/upload-pages-artifact@v3
         with:
           path: _site
+      # Publishing sometimes fails on GitHub's side ("Fetching artifact metadata failed"): retry
+      - id: deploy1
+        continue-on-error: true
+        uses: actions/deploy-pages@v4
+      - if: steps.deploy1.outcome == 'failure'
+        run: sleep 90
       - id: deployment
+        if: steps.deploy1.outcome == 'failure'
         uses: actions/deploy-pages@v4
