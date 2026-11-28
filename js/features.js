@@ -125,8 +125,10 @@ export function exposure(p) {
   let nSmall = 0;
   for (const h of hs) {
     const v = h.value;
+    let sector = null, amc = null;
     if (h.kind === "mf") {
       const s = mk.scheme(h.symbol) || {};
+      amc = s.house || "Unknown";
       const category = (s.category || "Other").split(" - ").pop().trim();
       for (const [c, w] of Object.entries(fundCaps(category, h.source_name || h.name))) cap[c].mf += v * w;
       cats[category] = (cats[category] || 0) + v;
@@ -140,8 +142,9 @@ export function exposure(p) {
       cats["Direct stocks"] = (cats["Direct stocks"] || 0) + v;
       const sec = ind || "Not in Nifty indices";
       sectors[sec] = (sectors[sec] || 0) + v;
+      sector = ind || null;
     }
-    rows.push({ id: h.id, name: h.name, kind: h.kind, value: v, pct: v / total });
+    rows.push({ id: h.id, name: h.name, kind: h.kind, value: v, pct: v / total, sector, amc });
   }
   rows.sort((a, b) => b.value - a.value);
   const lst = (d) => Object.entries(d).filter(([, v]) => v > 0).sort((a, b) => b[1] - a[1]).map(([name, value]) => ({ name, value, pct: value / total }));
@@ -288,8 +291,16 @@ export function guessBenchmark(name, category) {
   if (n.includes("infrastructure") || n.includes("infra")) return "infra";
   return "nifty500";
 }
+/** Watchlist items (instruments you track but don't own) shaped like holdings with no units */
+async function watchItems(kind) {
+  const [insts, txns] = await Promise.all([db.all("instruments"), db.all("txns")]);
+  const owned = new Set(txns.map((t) => t.instrument_id));
+  return insts.filter((i) => i.watch && !owned.has(i.id) && i.kind === kind && i.symbol).map((i) => ({ ...i, units: 0, value: 0, watch: true }));
+}
 export async function ratings(p) {
-  const funds = p.holdings.filter((h) => h.kind === "mf" && h.symbol && h.units > EPS);
+  const held = p.holdings.filter((h) => h.kind === "mf" && h.symbol && h.units > EPS);
+  const heldCodes = new Set(held.map((h) => h.symbol));
+  const funds = [...held, ...(await watchItems("mf")).filter((w) => !heldCodes.has(w.symbol))];
   const codes = new Set([...funds.map((f) => f.symbol), ...Object.values(BENCHMARKS).flatMap((b) => b.codes)]);
   const hist = new Map();
   await Promise.all([...codes].map(async (c) => { try { hist.set(c, await mk.mfHistory(c)); } catch (e) { hist.set(c, []); } }));
@@ -303,7 +314,7 @@ export async function ratings(p) {
   const ov = (await db.kvGet("bench_overrides")) || {};
   return { benchmarks, funds: funds.map((h) => {
     const s = mk.scheme(h.symbol) || {};
-    return { id: h.id, name: h.name, code: h.symbol, category: s.category || "", value: h.value,
+    return { id: h.id, name: h.name, code: h.symbol, category: s.category || "", value: h.value, watch: !!h.watch,
       benchmark: ov[h.id] || guessBenchmark(h.source_name || h.name, s.category || ""), ...periodReturns(hist.get(h.symbol) || []) };
   }) };
 }
@@ -372,14 +383,16 @@ export async function marketFunds(force = false) {
 
 /** Price returns (3M, 6M, 1Y absolute; 3Y, 5Y annualised) + FII / DII holding (Android app) for each stock you hold */
 export async function stockRatings(holdings, force = false) {
-  const stocks = holdings.filter((h) => h.kind === "stock" && h.units > EPS && h.symbol && h.price != null);
+  const held = holdings.filter((h) => h.kind === "stock" && h.units > EPS && h.symbol && h.price != null);
+  const heldSyms = new Set(held.map((h) => h.symbol));
+  const stocks = [...held, ...(await watchItems("stock")).filter((w) => w.price != null && w.price_date && !heldSyms.has(w.symbol))];
   const key = "stockrate:" + stocks.map((h) => `${h.symbol}@${h.price_date}`).sort().join(",");
   const c = await db.kvGet("stockrate");
   if (!force && c && c.key === key && Date.now() - c.t < 6 * 3600e3) return c.d;
   const P = [["r3m", 0, 3], ["r6m", 0, 6], ["r1y", 1, 0], ["r3y", 3, 0], ["r5y", 5, 0]];
   const out = [];
   const one = async (h) => {
-    const r = { id: h.id, name: h.name, symbol: h.symbol, value: h.value };
+    const r = { id: h.id, name: h.name, symbol: h.symbol, value: h.value, watch: !!h.watch };
     try {
       if (mk.NATIVE) {
         const pts = await direct.dailyCloses(h.symbol, "6y");  // ascending [[iso, close]]

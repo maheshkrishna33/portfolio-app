@@ -289,6 +289,22 @@ export function navOn(rows, date) {
   return [date, p0[1] + ((p1[1] - p0[1]) * (t - t0)) / (t1 - t0)];
 }
 
+/** Price history of a stock for the analytics screens -> {s: [[iso, close]…] ascending, freq}.
+ *  Android app: daily closes (kept 12 hours). Website: month-end closes from the daily build. */
+export async function stockSeries(sym) {
+  if (NATIVE) {
+    const key = "ds:" + sym, c = await db.kvGet(key);
+    if (c && Date.now() - c.t < 12 * 3600e3) return { s: c.s, freq: "W" };
+    try { const s = await direct.dailyCloses(sym, "6y"); await db.kvSet(key, { t: Date.now(), s }); return { s, freq: "W" }; }
+    catch (e) { return { s: c?.s || [], freq: "W" }; }
+  }
+  const m = (await monthly()).h?.[sym] || {};
+  const s = Object.keys(m).sort().map((k) => { const [y, mo] = k.split("-").map(Number); return [new Date(Date.UTC(y, mo, 0)).toISOString().slice(0, 10), m[k]]; });
+  const q = stock(sym);
+  if (q?.close != null && q.date && (!s.length || q.date > s[s.length - 1][0])) s.push([q.date, q.close]);
+  return { s, freq: "M" };
+}
+
 /** Month-end closes for stocks (for the growth chart) — downloaded only when needed.
  *  symbols: the stocks needed (the Android app fetches just those; the web version has them all). */
 export async function monthly(symbols = []) {

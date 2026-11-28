@@ -256,6 +256,19 @@ export async function shareholding(sym) {
   return { fii: a[0], dii: a[1], fii_prev: b[0], dii_prev: b[1], q: q[0].label, q_prev: q[1].label };
 }
 
+/** Splits, bonuses etc. for an NSE stock -> [{exDate: iso, subject}] */
+export async function corpActions(sym) {
+  if (!sym.endsWith(".NS")) return [];
+  if (Date.now() - nseReady > 20 * 60e3) { try { await fetch("https://www.nseindia.com/", { headers: NSE_HDR }); nseReady = Date.now(); } catch (e) { /* try anyway */ } }
+  const r = await fetch(`https://www.nseindia.com/api/corporates-corporateActions?index=equities&symbol=${encodeURIComponent(sym.slice(0, -3))}`, { headers: NSE_HDR });
+  if (!r.ok) throw new Error(`NSE ${r.status}`);
+  const MON = { JAN: "01", FEB: "02", MAR: "03", APR: "04", MAY: "05", JUN: "06", JUL: "07", AUG: "08", SEP: "09", OCT: "10", NOV: "11", DEC: "12" };
+  return ((await r.json()) || []).map((x) => {
+    const m = String(x.exDate || "").toUpperCase().match(/^(\d{2})-([A-Z]{3})-(\d{4})$/);
+    return m ? { exDate: `${m[3]}-${MON[m[2]]}-${m[1]}`, subject: x.subject || "" } : null;
+  }).filter(Boolean);
+}
+
 /** Exact closing price on (or just before) a date */
 export async function closeOn(sym, date) {
   const t = Math.floor(Date.parse(date + "T00:00:00Z") / 1000);

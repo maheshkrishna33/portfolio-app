@@ -1,11 +1,14 @@
 import * as db from "./db.js";
 import * as mk from "./market.js";
+import * as direct from "./direct.js";
 import * as data from "./data.js";
 import * as feat from "./features.js";
 import * as alerts from "./alerts.js";
 import { readWorkbook, buildWorkbook } from "./excel.js";
 import { lineChart, barChart, hbars, showTip, hideTip, tipRow } from "./charts.js";
 import { $, $$, esc, inr, signed, pct, cls, inrShort, fmtDate, nf0, nf2, nf3, MON, monLabel, todayIST, toast, saveFile, pickFile } from "./util.js";
+import "./analytics.js";       // globalThis.Analytics (shared with the PC app)
+import "./analytics_view.js";  // globalThis.AnalyticsView: Performance / Health / Goals screens
 
 const S = {
   tab: "home", kind: "", account: "", q: "", sort: "value", asc: false, p: null,
@@ -83,6 +86,31 @@ async function syncNavWatch() {
   } catch (e) { /* older app version without the background check */ }
 }
 
+/** Once a day (Android app): NSE splits / bonuses that your transactions don't reflect yet are added
+ *  (Analytics.corpFixes decides; already-adjusted data is left alone). Returns how many were applied. */
+async function corpCheck() {
+  if (!mk.NATIVE || (await db.kvGet("corp_checked")) === todayIST()) return 0;
+  const p = await data.getPortfolio({ includeClosed: true });
+  const stocks = p.holdings.filter((h) => h.kind === "stock" && h.symbol?.endsWith(".NS") && h.transactions?.length);
+  const ignore = (await db.kvGet("corp_ignore")) || [];
+  let n = 0;
+  for (const h of stocks) {
+    const acts = await direct.corpActions(h.symbol);
+    if (!acts.some((a) => globalThis.Analytics.parseAction(a.subject) && a.exDate > h.transactions[h.transactions.length - 1].date)) continue;  // nothing after the first trade
+    const closes = (await mk.stockSeries(h.symbol)).s;
+    for (const f of globalThis.Analytics.corpFixes(h, acts, closes, todayIST(), ignore)) { await data.applyCorpFix(h.id, f); n++; }
+  }
+  await db.kvSet("corp_checked", todayIST());
+  if (n) toast(`${n} split/bonus adjustment${n > 1 ? "s" : ""} added — see the notice on Home`, 5000);
+  return n;
+}
+async function corpBannerHtml() {
+  const since = new Date(Date.now() - 30 * 864e5).toISOString().slice(0, 10);
+  const log = ((await db.kvGet("corp_log")) || []).filter((e) => e.at >= since);
+  return log.length ? `<div class="banner">${log.map((e) => `<div>✔ ${esc(e.name.split(" - ")[0])}: ${esc(e.label)} on ${fmtDate(e.exDate)} — ${e.kind === "bonus" ? "bonus shares added" : "older trades adjusted (same amount invested)"}.
+    <button class="btn small" data-corpundo="${esc(e.key)}">Undo</button></div>`).join("")}</div>` : "";
+}
+
 async function refresh({ force = false, quiet = false, manual = false } = {}) {
   const btn = $("#refreshBtn");
   btn.classList.add("spin");
@@ -90,11 +118,15 @@ async function refresh({ force = false, quiet = false, manual = false } = {}) {
     const { meta, online } = await mk.ensureMarket({ force, manual });
     await mk.applyPrices();
     const pAll = await data.getPortfolio({});
-    const n = await alerts.check(pAll);
+    const n = await alerts.check(pAll, async (inst) => {  // 52-week high, for dip alerts
+      const s = inst.kind === "mf" ? await mk.mfHistory(inst.symbol) : (await mk.stockSeries(inst.symbol)).s;
+      return globalThis.Analytics.week52(s, inst.price, todayIST())?.high ?? null;
+    });
     if (n) toast(`${n} new alert${n > 1 ? "s" : ""} — see More › Alerts`);
     else if (!quiet) toast(online ? "Prices up to date" : "Offline — showing saved prices");
     mk.backfillPrevNavs().then(() => { syncNavWatch(); if (S.tab === "home" && !sheets.length) render(); });
     syncNavWatch();
+    corpCheck().then((k) => { if (k && S.tab === "home" && !sheets.length) render(); }).catch(() => { /* try again tomorrow */ });
     updateInfo(meta);
   } catch (e) {
     if (!quiet) toast(e.message, 4000);
@@ -184,10 +216,15 @@ async function renderHome() {
       <div class="legend"><span><i style="background:var(--s1)"></i>Funds ${inrShort(mfV)} · ${((mfV / s.value) * 100).toFixed(0)}%</span><span><i style="background:var(--s2)"></i>Stocks ${inrShort(stV)} · ${((stV / s.value) * 100).toFixed(0)}%</span></div></div>` : ""}
     ${review || noPrice ? `<div class="banner">${review ? `${review} holding(s) were linked to a price source automatically (marked “check”) — open them to confirm.` : ""}${noPrice ? `${noPrice} holding(s) have no price yet.` : ""}</div>` : ""}
     ${priceWarnings(holdings)}
+    ${await corpBannerHtml()}
     ${filtersHtml(true)}
     <div class="plbox" id="plBox"></div>
     <div class="list" id="hlist"></div>`;
   bindFilters(renderHome);
+  view.querySelectorAll("[data-corpundo]").forEach((b) => b.addEventListener("click", async () => {
+    if (!confirm("Undo this adjustment? It won't be applied again.")) return;
+    await data.undoCorpFix(b.dataset.corpundo); toast("Undone"); render();
+  }));
   const draw = (animate = false) => {
     holdings.forEach((h) => { const p = S.perf?.[h.id]; h.r1y = p ? p.r1y : null; h.r3y = p ? p.r3y : null; });
     const q = S.q.toLowerCase(), k = S.sort;
@@ -521,15 +558,54 @@ async function renderGrowth() {
 // ---------------------------------------------------------------- Insights: Monthly / Exposure / Ratings
 async function renderInsights() {
   await loadPortfolio();
-  view.innerHTML = `<div class="seg wrap" id="seg">${[["monthly", "Monthly"], ["exposure", "Exposure"], ["ratings", "Fund rating"], ["topfunds", "Top funds"], ["stockrate", "Rate stocks"]].map(([k, l]) => `<button class="${S.seg === k ? "on" : ""}" data-s="${k}">${l}</button>`).join("")}</div><div id="ins"></div>`;
+  view.innerHTML = `<div class="seg wrap" id="seg">${[["health", "Health"], ["performance", "Performance"], ["goals", "Goals"], ["monthly", "Monthly"], ["exposure", "Exposure"], ["ratings", "Fund rating"], ["topfunds", "Top funds"], ["stockrate", "Rate stocks"], ["watchlist", "Watchlist"]].map(([k, l]) => `<button class="${S.seg === k ? "on" : ""}" data-s="${k}">${l}</button>`).join("")}</div><div id="ins"></div>`;
   $("#seg").addEventListener("click", (e) => { const b = e.target.closest("button"); if (b) { S.seg = b.dataset.s; renderInsights(); } });
   const el = $("#ins");
-  if (S.seg === "monthly") await renderMonthly(el);
+  const AV = globalThis.AnalyticsView;
+  const guard = (fn) => fn(el, AN_AD).catch((e) => { el.innerHTML = `<div class="card"><div class="banner">${esc(e.message || e)}</div></div>`; });
+  if (S.seg === "performance") await guard(AV.performance);
+  else if (S.seg === "health") await guard(AV.health);
+  else if (S.seg === "goals") await guard(AV.goals);
+  else if (S.seg === "watchlist") await guard(AV.watchlist);
+  else if (S.seg === "monthly") await renderMonthly(el);
   else if (S.seg === "exposure") await renderExposure(el);
   else if (S.seg === "topfunds") await renderTopFunds(el);
   else if (S.seg === "stockrate") await renderStockRate(el);
   else await renderRatings(el);
 }
+
+// ---------------------------------------------------------------- adapter for the shared analytics screens
+const AN_AD = {
+  get today() { return todayIST(); },
+  get thresholds() { return S.th; },
+  portfolio: () => data.getPortfolio({ includeClosed: true }),
+  series: async (codes, syms) => {
+    const mf = {}, stock = {};
+    let freq = "W";
+    const q = [...codes.map((c) => ["mf", c]), ...syms.map((s) => ["st", s])];
+    for (let i = 0; i < q.length; i += 6) await Promise.all(q.slice(i, i + 6).map(async ([k, id]) => {
+      try {
+        if (k === "mf") mf[id] = await mk.mfHistory(id);
+        else { const r = await mk.stockSeries(id); stock[id] = r.s; freq = r.freq; }
+      } catch (e) { /* missing history: left out */ }
+    }));
+    return { mf, stock, stockFreq: freq };
+  },
+  exposure: async () => feat.exposure(await data.getPortfolio({})),
+  ratings: async () => feat.ratings(await data.getPortfolio({})),
+  perf: async () => feat.perfReturns((await data.getPortfolio({})).holdings),
+  getSettings: async () => ({ targets: await db.kvGet("set_targets"), limits: await db.kvGet("set_limits"), goals: await db.kvGet("set_goals"), watch_rules: await db.kvGet("set_watch_rules") }),
+  setSetting: (k, v) => db.kvSet("set_" + k, v),
+  toast: (m) => toast(m),
+  watchList: () => data.watchList(),
+  search: async (q) => { try { await mk.ensureMarket(); } catch (e) { /* use what's loaded */ } return [...mk.searchStocks(q, 8), ...mk.searchFunds(q, 8)]; },
+  watchAdd: async (it) => { const id = await data.watchAdd(it); await mk.invalidateQuotes(); refresh({ quiet: true }); return id; },
+  watchRemove: (id) => data.watchRemove(id),
+  rules: () => db.all("rules"),
+  addRule: (iid, kind, value, price) => alerts.addRule(iid, kind, value, price),
+  deleteRule: (id) => alerts.deleteRule(id),
+  get alertsNote() { return mk.NATIVE ? "Alerts are checked when you open the app or tap ↻." : "Alerts are checked when you open the app or tap ↻ (allow notifications in More › Settings)."; },
+};
 
 // ---------------------------------------------------------------- Top funds (whole market, your weights)
 const ls = { get: (k, d) => { try { return { ...d, ...JSON.parse(localStorage.getItem(k) || "{}") }; } catch (e) { return d; } }, set: (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) { /* */ } } };
@@ -605,7 +681,7 @@ async function renderStockRate(el, force = false) {
             ${SR.filter ? `<b>${shown.length} of ${rows.length} stocks match.</b>` : ""}</p>`
           : `<p class="muted small">FII / DII holding changes are only in the Android app (NSE doesn't allow websites to read them).</p>`}</div>
       ${shown.map((r) => `<div class="card rate ${r.pos <= 3 ? "top" : ""}">
-        <div class="rhead"><span class="medal">${medal(r.pos)}</span><div class="grow"><div class="nm">${esc(r.name.split(" - ")[0])}</div><div class="sub">${esc(r.symbol)} · ${inr(r.value)}</div></div>
+        <div class="rhead"><span class="medal">${medal(r.pos)}</span><div class="grow"><div class="nm">${r.watch ? `<span class="tag mine">👀</span> ` : ""}${esc(r.name.split(" - ")[0])}</div><div class="sub">${esc(r.symbol)} · ${r.watch ? "watchlist" : inr(r.value)}</div></div>
           <div class="score">${r.score.toFixed(0)}<div class="sub">${(r.sp * 100).toFixed(0)}%</div></div></div>
         <div class="scorebar"><span style="width:${(r.sp * 100).toFixed(1)}%"></span></div>
         <div class="metrics">${STOCK_M.slice(0, 5).map(([k, l]) => `<div><div class="k">${l}</div><div class="${cls(r[k])}">${r[k] == null ? "—" : pct(r[k])}</div><div class="sub">${r[k] == null ? "" : `#${r.rank[k]}/${r.of[k]}`}</div></div>`).join("")}</div>
@@ -705,7 +781,7 @@ async function renderRatings(el) {
       <label class="inl">Too young for a measure: <select id="miss"><option value="zero" ${S.missing === "zero" ? "selected" : ""}>0 points</option><option value="mid" ${S.missing === "mid" ? "selected" : ""}>middle points</option></select></label>
       <p class="muted small">Worst fund gets 1 point per measure, best gets as many points as there are funds. Score = Σ weight × points. “vs benchmark” = 3Y return minus the index (1Y if younger).</p></div>
       ${rows.map((x, i) => `<div class="card rate ${i < 3 ? "top" : ""}">
-        <div class="rhead"><span class="medal">${["🥇", "🥈", "🥉"][i] || i + 1}</span><div class="grow"><div class="nm">${esc(x.name)}</div><div class="sub">${esc((x.category || "").replace(/^Equity Schemes? - /, ""))}</div></div>
+        <div class="rhead"><span class="medal">${["🥇", "🥈", "🥉"][i] || i + 1}</span><div class="grow"><div class="nm">${x.watch ? `<span class="tag mine">👀</span> ` : ""}${esc(x.name)}</div><div class="sub">${esc((x.category || "").replace(/^Equity Schemes? - /, ""))}</div></div>
           <div class="score">${x.score.toFixed(0)}<div class="sub">${(x.sp * 100).toFixed(0)}%</div></div></div>
         <div class="scorebar"><span style="width:${(x.sp * 100).toFixed(1)}%"></span></div>
         <div class="metrics">${METRICS.map(([k, l]) => `<div><div class="k">${l}</div><div class="${cls(x[k])}">${x[k] == null ? "—" : pct(x[k])}</div><div class="sub">${x[k] == null ? "no history" : `#${x.rank[k]}/${x.of[k]}`}</div></div>`).join("")}</div>
@@ -868,8 +944,8 @@ async function exportExcel() {
 async function openAlerts(focusId) {
   const [s, rules, logs, pAll] = await Promise.all([alerts.settings(), db.all("rules"), db.all("log"), data.getPortfolio({})]);
   await alerts.markRead(); updateBadge();
-  const byId = new Map(pAll.holdings.map((h) => [h.id, h]));
-  const kinds = { above: "goes above", below: "goes below", move: "moves more than (% a day)" };
+  const byId = new Map([...(await db.all("instruments")).map((i) => [i.id, i]), ...pAll.holdings.map((h) => [h.id, h])]);  // incl. watchlist items
+  const kinds = { above: "goes above", below: "goes below", move: "moves more than (% a day)", dip: "falls % below its 52-week high" };
   openSheet("Alerts", `
     <div class="card"><h3>Settings</h3>
       <label class="inl">Alert when any holding moves more than <input id="aMove" type="number" step="0.5" min="0" inputmode="decimal" value="${s.move_pct}" style="width:70px">% in a day</label>
@@ -883,7 +959,7 @@ async function openAlerts(focusId) {
         <label>When it<select id="aKind">${Object.entries(kinds).map(([k, v]) => `<option value="${k}">${v}</option>`).join("")}</select></label>
         <label>Value<input id="aVal" type="number" step="any" min="0" inputmode="decimal" required></label>
         <button class="btn primary full">Add alert</button></form>
-      <div id="aRules">${rules.map((r) => { const h = byId.get(r.instrument_id); return `<div class="kv"><span>${esc(h?.name || "?")}<br><span class="muted small">${kinds[r.kind]} ${r.kind === "move" ? r.value + "%" : nf2.format(r.value)} · now ${h?.price != null ? nf2.format(h.price) : "—"}</span></span><button class="btn small danger" data-del="${r.id}">Remove</button></div>`; }).join("") || `<p class="muted small">No price alerts yet.</p>`}</div></div>
+      <div id="aRules">${rules.map((r) => { const h = byId.get(r.instrument_id); return `<div class="kv"><span>${esc(h?.name || "?")}<br><span class="muted small">${kinds[r.kind]} ${r.kind === "move" || r.kind === "dip" ? r.value + "%" : nf2.format(r.value)} · now ${h?.price != null ? nf2.format(h.price) : "—"}</span></span><button class="btn small danger" data-del="${r.id}">Remove</button></div>`; }).join("") || `<p class="muted small">No price alerts yet.</p>`}</div></div>
     <div class="card"><h3>Recent</h3>${logs.sort((a, b) => b.id - a.id).slice(0, 60).map((l) => `<div class="log"><b>${esc(l.title)}</b><div class="small">${esc(l.body || "")}</div><div class="muted small">${esc(l.ts)}</div></div>`).join("") || `<p class="muted small">Nothing yet.</p>`}</div>`,
   (b) => {
     const save = () => alerts.saveSettings({ move_pct: +b.querySelector("#aMove").value || 0, daily_summary: b.querySelector("#aSum").checked, notify: b.querySelector("#aNot").checked });
@@ -894,7 +970,7 @@ async function openAlerts(focusId) {
       await alerts.notify("test", "Portfolio alerts are working", "Alerts appear here (and as notifications if allowed)."); toast("Sent"); history.back(); setTimeout(() => openAlerts(), 350);
     };
     b.querySelector("#aSumNow").onclick = async () => { await alerts.sendSummary(pAll); toast("Summary added"); history.back(); setTimeout(() => openAlerts(), 350); };
-    const ph = () => { const h = byId.get(+b.querySelector("#aInst").value); b.querySelector("#aVal").placeholder = b.querySelector("#aKind").value === "move" ? "e.g. 3" : h?.price != null ? nf2.format(h.price) : ""; };
+    const ph = () => { const h = byId.get(+b.querySelector("#aInst").value); b.querySelector("#aVal").placeholder = b.querySelector("#aKind").value === "move" ? "e.g. 3" : b.querySelector("#aKind").value === "dip" ? "e.g. 20" : h?.price != null ? nf2.format(h.price) : ""; };
     b.querySelector("#aInst").onchange = ph; b.querySelector("#aKind").onchange = ph; ph();
     b.querySelector("#aForm").addEventListener("submit", async (e) => {
       e.preventDefault();

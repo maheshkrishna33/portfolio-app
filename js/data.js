@@ -66,8 +66,74 @@ export async function addTransaction(d) {
     else { inst = newInstrument(nextId(insts), ni.name, ni.kind, ni.symbol, ni.price); inst.needs_review = false; iid = inst.id; }
   }
   const txn = { id: nextId(txns), instrument_id: iid, ...t };
-  await db.atomic(["instruments", "txns"], (s) => { if (inst) s.instruments.put(inst); s.txns.put(txn); });
+  const watched = !inst && insts.find((i) => i.id === iid && i.watch);  // bought a watchlist item: now a holding
+  await db.atomic(["instruments", "txns"], (s) => { if (inst) s.instruments.put(inst); if (watched) s.instruments.put({ ...watched, watch: false }); s.txns.put(txn); });
   return txn.id;
+}
+
+// ---------------------------------------------------------------- splits & bonus issues (found by Analytics.corpFixes)
+export async function applyCorpFix(iid, fix) {
+  const [inst, txns] = await Promise.all([db.get("instruments", iid), db.all("txns")]);
+  if (!inst) throw new Error("Holding not found");
+  const entry = { key: fix.key, instrument_id: iid, name: inst.name, kind: fix.kind, exDate: fix.exDate, label: fix.label, at: todayIST(), updates: [], added: [] };
+  let tid = nextId(txns);
+  await db.atomic(["txns"], (s) => {
+    for (const u of fix.updates || []) {
+      const t = txns.find((x) => x.id === u.id && x.instrument_id === iid);
+      if (!t) continue;
+      entry.updates.push({ id: t.id, units: t.units, price: t.price, note: t.note || "" });
+      s.txns.put({ ...t, units: u.units, price: u.price, note: `${t.note || ""} [${fix.label} on ${fix.exDate}: adjusted automatically]`.trim() });
+    }
+    for (const a of fix.adds || []) {
+      const id = tid++;
+      entry.added.push(id);
+      s.txns.put({ id, instrument_id: iid, type: "BUY", date: a.date, units: a.units, price: 0, account: a.account, note: `${fix.label}: bonus shares added automatically` });
+    }
+  });
+  await db.kvSet("corp_log", [...((await db.kvGet("corp_log")) || []), entry].slice(-50));
+  return entry;
+}
+export async function undoCorpFix(key) {
+  const log = (await db.kvGet("corp_log")) || [];
+  const e = log.find((x) => x.key === key);
+  if (!e) return;
+  const txns = await db.all("txns");
+  await db.atomic(["txns"], (s) => {
+    for (const u of e.updates) { const t = txns.find((x) => x.id === u.id); if (t) s.txns.put({ ...t, units: u.units, price: u.price, note: u.note }); }
+    for (const id of e.added) s.txns.delete(id);
+  });
+  await db.kvSet("corp_log", log.filter((x) => x.key !== key));
+  await db.kvSet("corp_ignore", [...new Set([...((await db.kvGet("corp_ignore")) || []), key])]);
+}
+
+// ---------------------------------------------------------------- watchlist (instruments you track but don't own)
+export async function watchList() {
+  const [insts, txns] = await Promise.all([db.all("instruments"), db.all("txns")]);
+  const owned = new Set(txns.map((t) => t.instrument_id));
+  return insts.filter((i) => i.watch && !owned.has(i.id)).sort((a, b) => a.name.localeCompare(b.name));
+}
+export async function watchAdd({ kind, symbol, name }) {
+  if (!symbol || !name || !["stock", "mf"].includes(kind)) throw new Error("Pick a stock or fund");
+  const [insts, txns] = await Promise.all([db.all("instruments"), db.all("txns")]);
+  const ex = insts.find((i) => i.kind === kind && i.symbol === symbol);
+  if (ex && txns.some((t) => t.instrument_id === ex.id)) throw new Error("You already hold this");
+  if (ex) { await db.put("instruments", { ...ex, watch: true }); return ex.id; }
+  if (kind === "stock" && !name.toUpperCase().endsWith(symbol.toUpperCase())) name = `${name.trim().toUpperCase()} - ${symbol.toUpperCase()}`;
+  const inst = { ...newInstrument(nextId(insts), name, kind, symbol, null), needs_review: false, watch: true };
+  if (kind === "stock" && inst.price == null) {
+    const q = await mk.quoteNow(symbol).catch(() => null);
+    if (q?.close != null) Object.assign(inst, { price: q.close, prev_close: q.prev, price_date: q.date });
+  }
+  await db.put("instruments", inst);
+  return inst.id;
+}
+export async function watchRemove(iid) {
+  const owned = (await db.all("txns")).some((t) => t.instrument_id === iid);
+  const i = await db.get("instruments", iid);
+  if (!i) return;
+  if (owned) { await db.put("instruments", { ...i, watch: false }); return; }
+  const rules = (await db.all("rules")).filter((r) => r.instrument_id === iid);
+  await db.atomic(["instruments", "rules"], (s) => { rules.forEach((r) => s.rules.delete(r.id)); s.instruments.delete(iid); });
 }
 
 export async function updateTransaction(id, d) {
@@ -80,9 +146,10 @@ export async function deleteTransaction(id) {
   const t = await db.get("txns", id);
   if (!t) return;
   const rest = (await db.all("txns")).filter((x) => x.instrument_id === t.instrument_id && x.id !== id);
+  const inst = await db.get("instruments", t.instrument_id);
   await db.atomic(["txns", "instruments", "rules"], (s) => {
     s.txns.delete(id);
-    if (!rest.length) s.instruments.delete(t.instrument_id);
+    if (!rest.length && !inst?.watch) s.instruments.delete(t.instrument_id);
   });
 }
 
@@ -132,6 +199,9 @@ export async function importRows(rows, replace = true) {
     txns0.forEach((t) => { const n = insts0.find((i) => i.id === t.instrument_id)?.name; if (!n) return; if (!accts.has(n)) accts.set(n, new Set()); accts.get(n).add(t.account); });
     accts.forEach((set, nm) => { if (set.size === 1) keepAcct.set(nm, [...set][0]); });
   }
+  // the watchlist isn't in the file: keep it through an overwrite (with its alerts)
+  const owned0 = new Set(txns0.map((t) => t.instrument_id));
+  const watch0 = replace ? insts0.filter((i) => i.watch && !owned0.has(i.id)) : [];
   const insts = replace ? [] : [...insts0];
   const txns = replace ? [] : [...txns0];
   const hints = new Map();
@@ -152,6 +222,14 @@ export async function importRows(rows, replace = true) {
     if (dup) { skipped++; continue; }
     txns.push({ id: tid++, instrument_id: inst.id, ...t });
     added++;
+  }
+  if (replace) {  // re-add watchlist items the file doesn't contain
+    for (const w of watch0) {
+      const own = byName.get(w.name) || insts.find((i) => i.kind === w.kind && i.symbol && i.symbol === w.symbol);
+      if (own) continue;  // the file says you hold it now
+      const nw = { ...w, id: iid++ };
+      byName.set(nw.name, nw); insts.push(nw);
+    }
   }
   const rules = [];
   if (replace) {

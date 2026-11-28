@@ -13,11 +13,14 @@ export async function notify(kind, title, body) {
   const logs = (await db.all("log")).sort((a, b) => b.id - a.id);
   for (const l of logs.slice(300)) await db.del("log", l.id);
   const s = await settings();
-  const LN = window.Capacitor?.isNativePlatform?.() && window.Capacitor.Plugins?.LocalNotifications;
-  if (s.notify && LN) {
+  const native = window.Capacitor?.isNativePlatform?.() && window.Capacitor.Plugins;
+  if (s.notify && native) {
     try {
-      if ((await LN.checkPermissions()).display === "granted") {
-        await LN.schedule({ notifications: [{ id: Math.floor(Date.now() % 2e9), title, body, smallIcon: "ic_stat_notify" }] });
+      // The app's own notifier: LocalNotifications.schedule() asks for the "Alarms & reminders"
+      // permission on newer Android (it opens Settings and the alert never shows).
+      if (native.NavWatch?.notify) await native.NavWatch.notify({ title, body });
+      else if ((await native.LocalNotifications.checkPermissions()).display === "granted") {
+        await native.LocalNotifications.schedule({ notifications: [{ id: Math.floor(Date.now() % 2e9), title, body, smallIcon: "ic_stat_notify" }] });
       }
     } catch (e) { /* in-app list still has it */ }
     return;
@@ -34,15 +37,17 @@ export async function notify(kind, title, body) {
 export async function addRule(instrument_id, kind, value, currentPrice) {
   value = +value;
   if (!(value > 0)) throw new Error("Enter a positive value");
+  if (kind === "dip" && !(value < 100)) throw new Error("Enter a % below 100");
   const rules = await db.all("rules");
   if (kind === "move") for (const r of rules.filter((r) => r.instrument_id === instrument_id && r.kind === "move")) await db.del("rules", r.id);
-  const state = kind !== "move" && currentPrice != null ? (currentPrice >= value ? "above" : "below") : null;
+  const state = (kind === "above" || kind === "below") && currentPrice != null ? (currentPrice >= value ? "above" : "below") : null;
   await db.put("rules", { instrument_id, kind, value, last_state: state, created: nowStamp() });
 }
 export const deleteRule = (id) => db.del("rules", id);
 
-/** Run after prices are applied. p = full portfolio (all accounts) */
-export async function check(p) {
+/** Run after prices are applied. p = full portfolio (all accounts);
+ *  high52(instrument) -> 52-week high (for "falls X% below its 52-week high" alerts) */
+export async function check(p, high52 = null) {
   const s = await settings();
   const fired = (await db.kvGet("move_fired")) || {};
   const rules = await db.all("rules");
@@ -63,13 +68,27 @@ export async function check(p) {
     }
   }
   await db.kvSet("move_fired", fired);
+  const insts = new Map((await db.all("instruments")).map((i) => [i.id, i]));  // watchlist items aren't holdings
   for (const r of rules.filter((r) => r.kind !== "move")) {
-    const h = p.holdings.find((x) => x.id === r.instrument_id);
+    const h = p.holdings.find((x) => x.id === r.instrument_id) || insts.get(r.instrument_id);
     if (!h || h.price == null) continue;
-    const state = h.price >= r.value ? "above" : "below";
-    if (r.last_state && state !== r.last_state && state === r.kind) {
-      await notify("target", `${short(h.name)} is now ${r.kind} ${r.value.toFixed(2)}`, `Latest ${h.kind === "mf" ? "NAV" : "close"} ${h.price.toFixed(2)} (${h.price_date}). Worth ${inr(h.value)}.`);
-      n++;
+    const what = h.kind === "mf" ? "NAV" : "close", tail = h.value ? `Worth ${inr(h.value)}.` : "On your watchlist.";
+    let state;
+    if (r.kind === "dip") {
+      const hi = high52 ? await high52(h).catch(() => null) : null;
+      if (!hi) continue;
+      state = h.price <= hi * (1 - r.value / 100) ? "dip" : "up";
+      if (state === "dip" && r.last_state !== "dip") {  // incl. right away if it's already that far down
+        await notify("target", `${short(h.name)} is ${((1 - h.price / hi) * 100).toFixed(1)}% below its 52-week high`,
+          `Latest ${what} ${h.price.toFixed(2)} (${h.price_date}), 52-week high ${hi.toFixed(2)} (your trigger: ${r.value}% below). ${tail}`);
+        n++;
+      }
+    } else {
+      state = h.price >= r.value ? "above" : "below";
+      if (r.last_state && state !== r.last_state && state === r.kind) {
+        await notify("target", `${short(h.name)} is now ${r.kind} ${r.value.toFixed(2)}`, `Latest ${what} ${h.price.toFixed(2)} (${h.price_date}). ${tail}`);
+        n++;
+      }
     }
     if (state !== r.last_state) await db.put("rules", { ...r, last_state: state });
   }
