@@ -558,7 +558,7 @@ async function renderGrowth() {
 // ---------------------------------------------------------------- Insights: Monthly / Exposure / Ratings
 async function renderInsights() {
   await loadPortfolio();
-  view.innerHTML = `<div class="seg wrap" id="seg">${[["health", "Health"], ["performance", "Performance"], ["goals", "Goals"], ["monthly", "Monthly"], ["exposure", "Exposure"], ["ratings", "Fund rating"], ["topfunds", "Top funds"], ["stockrate", "Rate stocks"], ["watchlist", "Watchlist"]].map(([k, l]) => `<button class="${S.seg === k ? "on" : ""}" data-s="${k}">${l}</button>`).join("")}</div><div id="ins"></div>`;
+  view.innerHTML = `<div class="seg wrap" id="seg">${[["health", "Health"], ["performance", "Performance"], ["goals", "Goals"], ["monthly", "Monthly"], ["exposure", "Exposure"], ["ratings", "Fund rating"], ["topfunds", "Top funds"], ["stockrate", "Rate stocks"], ["watchlist", "Watchlist"], ["suggestions", "Suggestions"]].map(([k, l]) => `<button class="${S.seg === k ? "on" : ""}" data-s="${k}">${l}</button>`).join("")}</div><div id="ins"></div>`;
   $("#seg").addEventListener("click", (e) => { const b = e.target.closest("button"); if (b) { S.seg = b.dataset.s; renderInsights(); } });
   const el = $("#ins");
   const AV = globalThis.AnalyticsView;
@@ -567,6 +567,7 @@ async function renderInsights() {
   else if (S.seg === "health") await guard(AV.health);
   else if (S.seg === "goals") await guard(AV.goals);
   else if (S.seg === "watchlist") await guard(AV.watchlist);
+  else if (S.seg === "suggestions") await guard(AV.suggestions);
   else if (S.seg === "monthly") await renderMonthly(el);
   else if (S.seg === "exposure") await renderExposure(el);
   else if (S.seg === "topfunds") await renderTopFunds(el);
@@ -604,6 +605,10 @@ const AN_AD = {
   rules: () => db.all("rules"),
   addRule: (iid, kind, value, price) => alerts.addRule(iid, kind, value, price),
   deleteRule: (id) => alerts.deleteRule(id),
+  suggestData: (force) => feat.suggestData(force),
+  shareholding: mk.NATIVE ? (syms) => feat.suggestHoldings(syms) : null,
+  fundRank: () => feat.marketFunds(),
+  fundWeights: () => ({ weights: S.weights, missing: S.missing }),
   get alertsNote() { return mk.NATIVE ? "Alerts are checked when you open the app or tap ↻." : "Alerts are checked when you open the app or tap ↻ (allow notifications in More › Settings)."; },
 };
 

@@ -8,6 +8,7 @@ browser blocking). It publishes the WHOLE market — never anyone's holdings.
   data/stocks.json    every NSE + BSE stock: symbol, name, close, previous close, date
   data/indices.json   Nifty 100 / Midcap 150 / Smallcap 250 / Microcap 250 members + industry (for cap mix)
   data/monthly.json   month-end closes for NSE stocks (for the growth chart and 2018 grandfathering)
+  data/suggestions.json  companies passing the quality + growth screen (Suggestions tab; suggest_core.py)
 
 Run:  python tools/build_data.py --out _site/data [--prev-url https://<you>.github.io/<repo>/data]
 The previous build (fetched from --prev-url) supplies previous NAVs and the monthly history.
@@ -386,6 +387,47 @@ def build_fundrank(amfi, store_dir):
             "cats": {k: v.replace(" Fund", "") for k, v in RANK_CATS.items()}, "amcs": amfi["amcs"], "bench": bench, "funds": rows}
 
 
+def build_suggestions(indices, stocks, monthly, store_dir, prev):
+    """Quality + growth screen of every Nifty 500 + Microcap 250 company (see suggest_core.py).
+    Company results are cached in the NAV store for 3 days (they only change once a quarter)."""
+    import suggest_core as sc
+    q = (stocks or {}).get("q", {})
+    uni = {}
+    for cap in ("large", "mid", "small", "micro"):
+        for sym, ind in (indices or {}).get(cap, {}).items():
+            uni.setdefault(sym, {"cap": cap, "ind": ind, "name": (q.get(sym + ".NS") or [sym])[0]})
+    if len(uni) < 300:
+        raise RuntimeError(f"index lists look wrong ({len(uni)} companies)")
+    prices = {s: q[s + ".NS"][1] for s in uni if s + ".NS" in q}
+    h = (monthly or {}).get("h", {})
+    r1y = {}
+    for s in uni:
+        m = h.get(s + ".NS") or {}
+        if m:
+            last = max(m)
+            y, mo = int(last[:4]) - 1, last[5:7]
+            then = m.get(f"{y}-{mo}")
+            if then and s in prices:
+                r1y[s] = round(prices[s] / then - 1, 4)
+    out = sc.screen(uni, prices, cache_dir=os.path.join(store_dir, "_fund"), today=dt.datetime.now(IST).date(), log=log, r1y=r1y)
+    # FII / DII / promoter filings: NSE often refuses cloud servers, so this is best-effort (the
+    # Android and PC apps fetch them themselves); filings already read are kept from the last build
+    cache_p = os.path.join(store_dir, "_shp.json")
+    try:
+        with open(cache_p, encoding="utf-8") as f:
+            cache = json.load(f)
+    except (OSError, ValueError):
+        cache = {}
+    shp = sc.holdings([r["sym"] for r in out["stocks"]], cache, log=log)
+    if not shp and prev:
+        shp = {k: v for k, v in (prev.get("shp") or {}).items() if any(r["sym"] == k for r in out["stocks"])}
+    out["shp"] = shp
+    with open(cache_p, "w", encoding="utf-8") as f:
+        json.dump(cache, f)
+    log(f"  Suggestions: shareholding for {len(shp)} companies")
+    return out
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", required=True)
@@ -433,6 +475,14 @@ def main():
     files = {"amfi.json": amfi, "stocks.json": stocks, "indices.json": indices, "monthly.json": monthly}
     if fundrank:
         files["fundrank.json"] = fundrank
+    log("Suggestions screen…")
+    try:
+        files["suggestions.json"] = build_suggestions(indices, stocks, monthly, a.nav_store, load_prev(a.prev_url, "suggestions.json"))
+    except Exception as e:
+        errors.append(f"suggestions: {e}")
+        prev_sug = load_prev(a.prev_url, "suggestions.json")
+        if prev_sug:
+            files["suggestions.json"] = prev_sug
     for name, obj in files.items():
         if obj is None:
             errors.append(f"{name} missing")

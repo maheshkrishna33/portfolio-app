@@ -240,20 +240,22 @@ export async function shareholding(sym) {
     if (!/^(31-MAR|30-JUN|30-SEP|31-DEC)-\d{4}$/.test(d) || seen.has(d) || !x.xbrl) continue;
     seen.add(d);
     const [dd, mon, yy] = d.split("-");
-    q.push({ key: `${yy}-${String(MON[mon]).padStart(2, "0")}`, label: `${mon[0]}${mon.slice(1).toLowerCase()} ${yy}`, url: x.xbrl });
+    const prom = x.pr_and_prgrp != null && x.pr_and_prgrp !== "" && isFinite(+x.pr_and_prgrp) ? +x.pr_and_prgrp : null;
+    q.push({ key: `${yy}-${String(MON[mon]).padStart(2, "0")}`, label: `${mon[0]}${mon.slice(1).toLowerCase()} ${yy}`, url: x.xbrl, prom });
   }
   q.sort((a, b) => (a.key < b.key ? 1 : -1));
   if (q.length < 2) return null;
   const cache = (await kvGet("shp_cache")) || {};
-  const pct = (xml, ctx) => { const m = xml.match(new RegExp(`<in-bse-shp:ShareholdingAsAPercentageOfTotalNumberOfShares\\b[^>]*contextRef="${ctx}"[^>]*>([^<]+)<`)); return m ? +(+m[1] * 100).toFixed(2) : null; };
-  const filing = async (url) => {
-    if (cache[url]) return cache[url];
+  const pct = (xml, ctx, tag = "ShareholdingAsAPercentageOfTotalNumberOfShares") => { const m = xml.match(new RegExp(`<in-bse-shp:${tag}\\b[^>]*contextRef="${ctx}"[^>]*>([^<]+)<`)); return m ? +(+m[1] * 100).toFixed(2) : null; };
+  const filing = async (url) => {  // [fii %, dii %, promoter shares pledged as % of promoter shares]
+    if (cache[url] && cache[url].length >= 3) return cache[url];
     const x = await (await fetch(url, { headers: NSE_HDR })).text();
-    return (cache[url] = [pct(x, "InstitutionsForeign_ContextI"), pct(x, "InstitutionsDomestic_ContextI")]);
+    return (cache[url] = [pct(x, "InstitutionsForeign_ContextI"), pct(x, "InstitutionsDomestic_ContextI"),
+      pct(x, "ShareholdingOfPromoterAndPromoterGroup_ContextI", "EncumberedShareUnderPledgedAsPercentageOfTotalNumberOfShares") || 0]);
   };
   const [a, b] = [await filing(q[0].url), await filing(q[1].url)];
   await kvSet("shp_cache", cache);
-  return { fii: a[0], dii: a[1], fii_prev: b[0], dii_prev: b[1], q: q[0].label, q_prev: q[1].label };
+  return { fii: a[0], dii: a[1], pledge: a[2], prom: q[0].prom, fii_prev: b[0], dii_prev: b[1], prom_prev: q[1].prom, q: q[0].label, q_prev: q[1].label };
 }
 
 /** Splits, bonuses etc. for an NSE stock -> [{exDate: iso, subject}] */

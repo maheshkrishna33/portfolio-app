@@ -311,5 +311,119 @@
     if (items.length) { await loadSeries(); draw(); }
   };
 
+  // ------------------------------------------------------------ Suggestions
+  //   ad.suggestData()      -> {data: suggestions.json, prices: {SYM: price}, priceDate}
+  //   ad.shareholding(syms) -> {SYM: {fii, dii, prom, pledge, *_prev, q, q_prev}}  (null: not available here)
+  //   ad.fundRank()         -> fundrank.json;  ad.fundWeights() -> {weights, missing}
+  V.suggestions = async function (el, ad, force = false) {
+    el.innerHTML = `<div class="an-card muted">Loading the screen: company results for ~750 companies, today's prices and fund returns…</div>`;
+    const st = Object.assign({ cap: "all", tier: "good", multi: false, hideHeld: false }, ls.get("an.sug", {}));
+    const save = () => ls.set("an.sug", st);
+    let base, fr = null, fw = null, p;
+    try {
+      [base, p] = await Promise.all([ad.suggestData(force), ad.portfolio()]);
+    } catch (e) {
+      el.innerHTML = `<div class="an-card">Couldn't load the screen: ${esc(e.message || e)}</div>`;
+      return;
+    }
+    try { [fr, fw] = await Promise.all([ad.fundRank(), ad.fundWeights()]); } catch (e) { fr = null; }
+    const live = p.holdings.filter((h) => h.units > 1e-9 || h.value > 0);
+    const held = new Set(live.filter((h) => h.kind === "stock" && h.symbol).map((h) => h.symbol.replace(/\.(NS|BO)$/, "")));
+    const heldFunds = new Set(live.filter((h) => h.kind === "mf" && h.symbol).map((h) => h.symbol));
+    const shp = { ...(base.data.shp || {}) };
+    let shpState = ad.shareholding ? "loading" : "none";
+    const f1 = (v, dp = 1) => (v == null || !isFinite(v) ? "—" : v.toFixed(dp));
+    const pp = (v) => (v == null ? "—" : `${v > 0 ? "+" : ""}${v.toFixed(2)} pts`);
+    const CAPL = { large: "Large cap", mid: "Mid cap", small: "Small cap", micro: "Micro cap" };
+    const draw = () => {
+      const res = A().suggest(base.data, base.prices || {}, shp, held);
+      let list = res.picks.filter((r) => (st.tier === "strong" ? r.tier === "strong" : true) && (st.cap === "all" || r.cap === st.cap)
+        && (!st.multi || r.multi) && (!st.hideHeld || !r.held));
+      const strongN = res.picks.filter((r) => r.tier === "strong").length;
+      const card1 = (r) => {
+        const h = r.h, q = r.q;
+        return `<div class="an-card an-sug">
+          <div class="an-h"><h3>${esc(String(r.name).replace(/ (Ltd|Limited)\.?$/i, ""))}</h3>
+            <span><span class="an-sc an-${r.tier}">${r.score}</span> <b>${r.tier === "strong" ? "Strong candidate" : "Worth a look"}</b></span></div>
+          <div class="an-sub">${esc(r.sym)} · ${esc(r.ind || "")} · ${CAPL[r.cap] || ""}${r.multi ? ` · <span class="an-pill an-rocket">🚀 Multibagger profile</span>` : ""}${r.held ? ` · <span class="an-pill">You hold this</span>` : ""}</div>
+          <div class="an-kv an-kv6">
+            <span>CMP</span><b class="cmp">${r.price.toLocaleString("en-IN", { maximumFractionDigits: 2 })}</b>
+            <span>P/E (industry)</span><b>${f1(r.pe)} <small>(${f1(r.indPe)})</small></b>
+            <span>PEG</span><b class="${r.peg <= 1 ? "up" : ""}">${f1(r.peg, 2)}</b>
+            <span>Profit 3Y p.a.</span><b class="up">${pct(r.ni_cagr, false, 0)}</b>
+            <span>Sales 3Y p.a.</span><b class="up">${pct(r.rev_cagr, false, 0)}</b>
+            <span>ROE</span><b>${pct(r.roe, false, 0)}</b>
+            <span>Debt / equity</span><b>${r.fin ? "n/a (lender)" : f1(r.de, 2)}</b>
+            <span>Latest qtr profit</span><b class="${cls(r.qv)}" title="${q?.yoy != null ? "vs the same quarter a year ago" : "vs last year's average quarter"}">${r.qv != null ? pct(r.qv, true, 0) + (q?.yoy == null ? "*" : "") : "—"}</b>
+            <span>FII change</span><b class="${cls(r.dF)}">${h ? pp(r.dF) : shpState === "loading" ? "…" : "—"}</b>
+            <span>DII change</span><b class="${cls(r.dD)}">${h ? pp(r.dD) : shpState === "loading" ? "…" : "—"}</b>
+            <span>Promoter change</span><b class="${cls(r.dP)}">${h ? pp(r.dP) : shpState === "loading" ? "…" : "—"}</b>
+            <span>Promoter pledge</span><b class="${h?.pledge > 0 ? "down" : ""}">${h ? `${f1(h.pledge)}%` : shpState === "loading" ? "…" : "—"}</b></div>
+          <div class="an-scoreparts">${[["Growth", r.parts.growth, 35], ["Quality", r.parts.quality, 30], ["Price", r.parts.value, 25], ["Institutions & promoters", r.parts.people, 10]]
+            .map(([l, v, m]) => `<span>${l} <b>${Math.round(v)}/${m}</b>${bar(v / m)}</span>`).join("")}</div>
+          <div class="an-cols"><div><h4>Why it's here</h4><ul>${r.why.map((x) => `<li>${esc(x)}</li>`).join("")}</ul></div>
+            <div><h4>Risks</h4><ul class="an-risk">${r.risk.map((x) => `<li>${esc(x)}</li>`).join("") || "<li>No specific red flags in the numbers. Market risk still applies.</li>"}</ul></div></div>
+          ${r.held ? "" : `<div class="an-ctl"><button class="an-btn" data-watch="${esc(r.sym)}">+ Add to watchlist</button></div>`}
+        </div>`;
+      };
+      const pricey = res.pricey.slice(0, 12);
+      const funds = fr && fw ? A().fundPicks(fr, fw.weights, fw.missing, heldFunds) : [];
+      const fundHtml = funds.map((c) => `<div class="an-card"><div class="an-h"><h3>${esc(c.label)} funds</h3><span class="muted">${c.n} Direct plans ranked · ${esc(c.bench.name || "")}</span></div>
+          ${c.heldCount >= 3 ? `<p class="an-note an-warn">You already hold ${c.heldCount} ${esc(c.label.toLowerCase())} funds. Another one adds little diversification: if you like one below, think of it as a replacement for your weakest, not an addition.</p>` : ""}
+          ${c.picks.length ? c.picks.map((f) => `<div class="an-row an-fund"><span class="an-name">${esc(f.name)}<small>${esc(f.amc)}${f.held ? " · You hold this" : ""}</small>
+              <ul>${f.why.map((x) => `<li>${esc(x)}</li>`).join("")}</ul></span><span class="up">${pct(f.r5y, false)}<small>5Y p.a.</small></span></div>`).join("")
+            : `<p class="muted">No fund in this category beats its index by a clear margin over both 5 and 3 years, so nothing to suggest.</p>`}</div>`).join("");
+      const lo = Object.entries(base.data.left_out || {}).slice(0, 6).map(([k, v]) => `${v} ${esc(k)}`).join(" · ");
+      el.innerHTML = `<div class="an-card"><div class="an-h"><h3>Suggestions</h3><button class="an-btn" id="sgRef">↻ Refresh</button></div>
+          <p class="an-note">Every company in the Nifty 500 and Nifty Microcap 250 (${base.data.screened || base.data.universe} with results) is checked the way fund houses describe picking stocks
+            (<b>Quality, Growth, Price</b>, as in Motilal Oswal's QGLP and the PEG / "growth at a reasonable price" style), plus <b>who is buying</b>: foreign and domestic institutions and promoters.</p>
+          <div class="an-steps"><span><b>1 · Quality</b> profit every year, return on equity ≥ 15%, debt ≤ equity, ≥ 60% of profit as cash</span>
+            <span><b>2 · Growth</b> profit ≥ 15% a year and sales ≥ 10% a year over 3 years, latest quarter not down sharply</span>
+            <span><b>3 · Price</b> P/E ≤ ${A().SUGGEST.peMax}, PEG ≤ ${A().SUGGEST.pegMax}, compared with its industry</span>
+            <span><b>4 · People</b> FII / DII / promoter stake changes; promoter pledges over ${A().SUGGEST.pledgeMax}% rule it out</span></div>
+          <p class="an-note"><b>${base.data.stocks.length}</b> companies cleared steps 1 and 2. <b>${res.picks.length}</b> also scored ${A().SUGGEST.good}+ out of 100 after price and people (${strongN} at ${A().SUGGEST.strong}+).
+            ${res.pricey.length} good businesses are left out because the price is too high right now${res.blocked.length ? `, ${res.blocked.length} because of promoter pledges` : ""}.</p>
+          <div class="an-ctl an-chips" id="sgCap">${[["all", "All sizes"], ...Object.entries(CAPL)].map(([k, l]) => `<button class="${st.cap === k ? "on" : ""}" data-cap="${k}">${l}</button>`).join("")}</div>
+          <div class="an-ctl"><label><select id="sgTier"><option value="good" ${st.tier === "good" ? "selected" : ""}>Strong + worth a look</option><option value="strong" ${st.tier === "strong" ? "selected" : ""}>Strong candidates only</option></select></label>
+            <label class="an-chk"><input type="checkbox" id="sgMulti" ${st.multi ? "checked" : ""}> Only 🚀 multibagger profile</label>
+            <label class="an-chk"><input type="checkbox" id="sgHeld" ${st.hideHeld ? "checked" : ""}> Hide stocks I own</label></div>
+          ${shpState === "loading" ? `<p class="an-note">Reading the latest shareholding filings from NSE…</p>` : shpState === "none" ? `<p class="an-note">${Object.keys(shp).length ? `FII / DII / promoter figures are from the shareholding filings read when the list was built (${esc(base.data.built || "")}).`
+            : "FII / DII / promoter changes aren't available in this version (NSE blocks websites); they're used in the Android and PC apps."}</p>` : ""}
+        </div>
+        ${list.length ? list.map(card1).join("") : `<div class="an-card"><h3>Nothing meets the bar${st.cap !== "all" || st.multi || st.tier === "strong" ? " with these filters" : " today"}</h3>
+          <p class="an-note">No company passes every step right now${st.cap !== "all" || st.multi || st.tier === "strong" ? " in this selection. Try widening the filters" : ". That's a valid answer: it's better to wait than to buy something that doesn't qualify"}.</p></div>`}
+        ${pricey.length ? `<div class="an-card"><h3>Good businesses, price too high for now</h3><p class="an-note">These pass Quality and Growth but fail on Price (P/E over ${A().SUGGEST.peMax} or PEG over ${A().SUGGEST.pegMax}). Ones to watch for a better price.</p>
+          <div class="an-table an-5"><div class="an-tr an-th"><span>Company</span><span>Profit 3Y</span><span>P/E</span><span>PEG</span><span></span></div>
+          ${pricey.map((r) => `<div class="an-tr"><span>${esc(String(r.name).replace(/ (Ltd|Limited)\.?$/i, ""))}<small> ${esc(r.sym)} · ${CAPL[r.cap] || ""}</small></span><span class="up">${pct(r.ni_cagr, false, 0)}</span><span>${f1(r.pe)}</span><span>${f1(r.peg, 2)}</span>
+            <span>${r.held ? "You hold this" : `<button class="an-btn" data-watch="${esc(r.sym)}">+ Watch</button>`}</span></div>`).join("")}</div></div>` : ""}
+        ${funds.length ? `<div class="an-card"><h3>Mutual funds worth a look</h3><p class="an-note">The best-ranked Direct plans in each category on your “Rate my funds” weights, shown only if they beat the category's index by at least 1.5 pts a year over 5 years and 1 pt over 3 years.</p></div>${fundHtml}` : ""}
+        <div class="an-card"><p class="an-note"><b>How to use this:</b> it's a rules-based screen of published numbers, not investment advice, and I'm not a licensed adviser. A company that passes is a starting point for your own reading:
+          its latest results, annual report, management commentary, and why the market is pricing it where it is. No screen can see fraud, a lost contract, or a change in management.
+          Company results ${esc(base.data.source || "")} Screen built ${esc(base.data.built || "")}, prices ${esc(base.priceDate || "")}.${lo ? ` Left out at steps 1-2: ${lo}.` : ""}</p></div>`;
+      el.querySelector("#sgRef").addEventListener("click", () => V.suggestions(el, ad, true));
+      el.querySelector("#sgCap").addEventListener("click", (e) => { const b = e.target.closest("button"); if (b) { st.cap = b.dataset.cap; save(); draw(); } });
+      el.querySelector("#sgTier").addEventListener("change", (e) => { st.tier = e.target.value; save(); draw(); });
+      el.querySelector("#sgMulti").addEventListener("change", (e) => { st.multi = e.target.checked; save(); draw(); });
+      el.querySelector("#sgHeld").addEventListener("change", (e) => { st.hideHeld = e.target.checked; save(); draw(); });
+      el.querySelectorAll("[data-watch]").forEach((b) => b.addEventListener("click", async () => {
+        const c = base.data.stocks.find((x) => x.sym === b.dataset.watch);
+        try { await ad.watchAdd({ kind: "stock", symbol: c.sym + ".NS", name: c.name }); b.textContent = "✓ Watching"; b.disabled = true; ad.toast("Added to your watchlist"); }
+        catch (err) { ad.toast(err.message || String(err)); }
+      }));
+    };
+    draw();
+    if (ad.shareholding) {
+      // filings only for the companies that pass on price (the ones that can be shown)
+      const res = A().suggest(base.data, base.prices || {}, {}, held);
+      const need = [...res.picks, ...res.low].map((r) => r.sym).filter((s) => !shp[s]);
+      try {
+        const got = need.length ? await ad.shareholding(need) : {};
+        if (got) Object.assign(shp, got);
+        shpState = got ? "done" : "none";
+      } catch (e) { shpState = "none"; }
+      draw();
+    }
+  };
+
   g.AnalyticsView = V;
 })(globalThis);

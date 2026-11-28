@@ -381,6 +381,51 @@ export async function marketFunds(force = false) {
   }
 }
 
+/** Suggestions: companies passing the quality + growth screen (published daily) + today's prices */
+export async function suggestData(force = false) {
+  const c = await db.kvGet("suggest");
+  let d = !force && c && Date.now() - c.t < 3 * 3600e3 ? c.d : null;
+  if (!d) {
+    try {
+      const url = mk.NATIVE ? "https://maheshkrishna33.github.io/portfolio-app/data/suggestions.json" : "./data/suggestions.json";
+      const r = await fetch(`${url}?t=${Math.floor(Date.now() / 600e3)}`, { cache: "no-cache" });
+      if (!r.ok) throw new Error(`HTTP ${r.status}`);
+      d = await r.json();
+      await db.kvSet("suggest", { t: Date.now(), d });
+    } catch (e) {
+      if (c) d = c.d;  // offline: last copy
+      else throw new Error("Couldn't download the suggestions list (" + (e.message || e) + "). Check the internet and try again.");
+    }
+  }
+  try { await mk.ensureMarket(); } catch (e) { /* use the prices in the file */ }
+  const prices = {};
+  let priceDate = d.built;
+  for (const s of d.stocks) {
+    const q = mk.stock(s.sym + ".NS");
+    if (q?.close) { prices[s.sym] = q.close; if (q.date > priceDate) priceDate = q.date; }
+  }
+  if (mk.NATIVE) {  // live prices during market hours
+    try {
+      const q = await direct.quotes(d.stocks.map((s) => s.sym + ".NS"));
+      for (const [k, v] of Object.entries(q)) { prices[k.slice(0, -3)] = v[1]; if (v[3] > priceDate) priceDate = v[3]; }
+    } catch (e) { /* keep the closes */ }
+  }
+  return { data: d, prices, priceDate };
+}
+
+/** FII / DII / promoter stakes for the suggestion list (Android app; kept for the day) */
+export async function suggestHoldings(syms) {
+  const today = todayIST();
+  const c = (await db.kvGet("sug_shp")) || {};
+  const rows = c.date === today ? c.rows : {};
+  const todo = syms.filter((s) => !(s in rows));
+  for (let i = 0; i < todo.length; i += 4) {
+    await Promise.all(todo.slice(i, i + 4).map(async (s) => { try { rows[s] = await direct.shareholding(s + ".NS"); } catch (e) { rows[s] = null; } }));
+  }
+  await db.kvSet("sug_shp", { date: today, rows });
+  return Object.fromEntries(syms.filter((s) => rows[s]).map((s) => [s, rows[s]]));
+}
+
 /** Price returns (3M, 6M, 1Y absolute; 3Y, 5Y annualised) + FII / DII holding (Android app) for each stock you hold */
 export async function stockRatings(holdings, force = false) {
   const held = holdings.filter((h) => h.kind === "stock" && h.units > EPS && h.symbol && h.price != null);

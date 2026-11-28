@@ -387,5 +387,137 @@
     return { score, parts, fixes };
   };
 
+  // ------------------------------------------------------------ ranking (shared)
+  /** Rank rows on several measures: worst gets 1 point, best gets n (ties share), score = Σ weight × points. */
+  A.rankBy = function (rows, metrics, weights, missing) {
+    rows.forEach((r) => { r.pts = {}; r.rank = {}; r.of = {}; });
+    for (const [k] of metrics) {
+      const have = rows.filter((r) => r[k] != null).sort((a, b) => a[k] - b[k]), m = have.length;
+      for (let i = 0; i < m;) {
+        let j = i;
+        while (j + 1 < m && have[j + 1][k] === have[i][k]) j++;
+        for (let x = i; x <= j; x++) { have[x].pts[k] = (i + j + 2) / 2; have[x].rank[k] = m - j; have[x].of[k] = m; }
+        i = j + 1;
+      }
+      rows.filter((r) => r[k] == null).forEach((r) => { r.pts[k] = missing === "zero" ? 0 : (m + 1) / 2; });
+    }
+    const max = metrics.reduce((a, [k]) => a + (weights[k] || 0) * rows.length, 0) || 1;
+    rows.forEach((r) => { r.score = metrics.reduce((a, [k]) => a + (weights[k] || 0) * r.pts[k], 0); r.sp = r.score / max; });
+    rows.sort((a, b) => b.score - a.score || (b.r5y ?? -9) - (a.r5y ?? -9));
+    rows.forEach((r, i) => (r.pos = i + 1));
+    return rows;
+  };
+
+  // ------------------------------------------------------------ suggestions
+  // Quality + Growth + Price + People, the way fund houses describe picking stocks (e.g. Motilal
+  // Oswal's QGLP, PEG / "growth at a reasonable price"). The daily job keeps only companies that
+  // clear the quality + growth bar (tools/suggest_core.py); here the live price and the latest
+  // shareholding filings are added, each company gets a 0-100 score, and its reasons and risks.
+  A.SUGGEST = { peMax: 70, pegMax: 1.5, pledgeMax: 25, strong: 75, good: 62, gCap: 0.35 };
+  const lin = (v, a, b, pts) => (v == null ? 0 : Math.max(0, Math.min(1, (v - a) / (b - a))) * pts);
+  const P = (v, dp = 0) => `${(v * 100).toFixed(dp)}%`;
+  const cr = (v) => `₹${Math.round(v).toLocaleString("en-IN")} Cr`;
+  const fyOf = (iso) => `FY${String(+iso.slice(0, 4) % 100).padStart(2, "0")}`;
+  const monOf = (iso) => new Date(iso + "T00:00:00Z").toLocaleString("en-GB", { month: "short", year: "numeric", timeZone: "UTC" });
+
+  /** data: suggestions.json; prices {SYM: price}; shp {SYM: {fii, dii, prom, pledge, *_prev, q}} (any may be missing);
+   *  held: Set of SYM you own. -> {picks, pricey, blocked, low, considered} */
+  A.suggest = function (data, prices = {}, shp = {}, held = new Set()) {
+    const S = A.SUGGEST, out = { picks: [], pricey: [], blocked: [], low: [], considered: (data?.stocks || []).length };
+    for (const c of data?.stocks || []) {
+      const price = prices[c.sym] ?? c.price;
+      if (!price || !c.eps) continue;
+      const pe = price / c.eps, g = Math.min(c.ni_cagr, S.gCap), peg = pe / (g * 100);
+      const indPe = data.ind_pe?.[c.ind] ?? null, rel = indPe ? pe / indPe : null;
+      const h = shp[c.sym] || null;
+      const d = (a, b) => (a != null && b != null ? +(a - b).toFixed(2) : null);
+      const dF = h ? d(h.fii, h.fii_prev) : null, dD = h ? d(h.dii, h.dii_prev) : null, dP = h ? d(h.prom, h.prom_prev) : null;
+      const row = { ...c, price, pe, peg, indPe, rel, h, dF, dD, dP, held: held.has(c.sym) };
+      if (!(pe > 0 && pe <= S.peMax && peg <= S.pegMax)) { out.pricey.push(row); continue; }
+      if (h && h.pledge > S.pledgeMax) { out.blocked.push(row); continue; }
+      const q = c.q, qv = q ? (q.yoy ?? q.run ?? null) : null;  // latest quarter: vs a year ago, else vs last year's average quarter
+      row.qv = qv;
+      const growth = lin(Math.min(c.ni_cagr, 0.5), 0.15, 0.4, 18) + lin(Math.min(c.rev_cagr, 0.4), 0.1, 0.3, 10)
+        + (qv == null ? 2 : qv >= 0.15 ? 7 : qv >= 0 ? 4 : 0)
+        - (c.ni_cagr > 0.6 ? 5 : 0) - (c.ni_cagr > c.rev_cagr + 0.15 ? 4 : 0);  // low-base / margin-only growth is less dependable
+      const quality = lin(c.roe, 0.15, 0.35, 13) + (c.down_years === 0 ? 4 : 0)
+        + (c.fin ? lin(c.roe_avg, 0.12, 0.25, 7) + 3 : lin(c.cash, 0.6, 1.1, 7) + lin(1 - c.de, 0, 1, 6));
+      const value = lin(S.pegMax - peg, 0, 1, 15) + (rel == null ? 5 : lin(1.3 - rel, 0, 0.6, 10));
+      const people = !h ? 4 : Math.max(0, lin((dF ?? 0) + (dD ?? 0), -2, 2, 7) + (dP == null ? 1.5 : dP >= 0 ? 3 : dP > -1 ? 1.5 : 0) - (h.pledge > 0 ? 3 : 0));
+      row.parts = { growth: Math.max(0, growth), quality, value, people };
+      row.score = Math.round(Math.max(0, growth) + quality + value + people);
+      row.tier = row.score >= S.strong ? "strong" : row.score >= S.good ? "good" : null;
+      // the profile of past multibaggers: a smaller company still growing fast and steadily, earning well, not
+      // yet expensive, with the latest quarter still growing and promoters not selling or pledging
+      row.multi = row.score >= 70 && ["mid", "small", "micro"].includes(c.cap) && c.ni_cagr >= 0.25 && c.ni_cagr <= 0.8 && c.rev_cagr >= 0.18
+        && c.down_years === 0 && qv != null && qv >= 0.1 && peg <= 1 && c.roe >= 0.18
+        && !(dP != null && dP < -0.5) && !(h && h.pledge > 5);
+      // ---- reasons
+      const why = [];
+      why.push(`Profit grew ${P(c.ni_cagr)} a year for 3 years (${cr(c.ni[0])} in ${fyOf(A.addDays(c.fy, -1095))} → ${cr(c.ni[3])} in ${fyOf(c.fy)}).`);
+      why.push(`Sales grew ${P(c.rev_cagr)} a year over the same 3 years.`);
+      if (q && q.yoy != null && q.yoy > 0) why.push(`Latest quarter (${monOf(q.date)}): profit up ${P(q.yoy)} on a year earlier${q.rev_yoy != null ? `, sales up ${P(q.rev_yoy)}` : ""}.`);
+      else if (q && q.yoy == null && q.run != null && q.run > 0) why.push(`Latest quarter (${monOf(q.date)}): profit of ${cr(q.ni)} is ${P(q.run)} above last year's average quarter.`);
+      if (c.down_years === 0) why.push("Profit rose in every one of the last 3 years.");
+      why.push(`Return on equity ${P(c.roe)}: it earns about ₹${Math.round(c.roe * 100)} a year on every ₹100 of shareholders' money.`);
+      if (!c.fin && c.de != null && c.de < 0.3) why.push(c.de < 0.05 ? "Practically no debt." : `Low debt: borrowings are ${P(c.de)} of equity.`);
+      if (!c.fin && c.cash >= 0.9) why.push(`Profits are real cash: operating cash flow was ${P(c.cash)} of profit over 3 years.`);
+      if (peg <= 1) why.push(`Reasonably priced for its growth: P/E ${pe.toFixed(1)} against profit growth of ${P(c.ni_cagr)} (PEG ${peg.toFixed(2)}; under 1 is cheap for the growth).`);
+      if (rel != null && rel < 0.9) why.push(`Cheaper than its industry: P/E ${pe.toFixed(1)} vs ${indPe.toFixed(1)} for ${c.ind} companies.`);
+      if (dD != null && dD >= 0.3) why.push(`Domestic institutions (mutual funds, insurers) raised their stake by ${dD.toFixed(2)} pts to ${h.dii.toFixed(2)}% (${h.q}).`);
+      if (dF != null && dF >= 0.3) why.push(`Foreign institutions raised their stake by ${dF.toFixed(2)} pts to ${h.fii.toFixed(2)}% (${h.q}).`);
+      if (dP != null && dP > 0.1) why.push(`Promoters raised their own stake by ${dP.toFixed(2)} pts to ${h.prom.toFixed(2)}%.`);
+      // ---- risks
+      const risk = [];
+      if (c.cap === "micro") risk.push("Microcap: a small, thinly traded company. Prices can swing 40-60% and it can be hard to sell in a falling market.");
+      else if (c.cap === "small") risk.push("Small cap: can fall 30-50% in a bad market even if the business is fine.");
+      if (c.ni_cagr > 0.6) risk.push(`Very fast growth from a low base (${cr(c.ni[0])} profit 3 years ago). Growth this fast rarely continues.`);
+      if (c.ni_cagr > c.rev_cagr + 0.15) risk.push("Profit grew much faster than sales (margins widened). That part of the growth may not repeat.");
+      if (!q) risk.push("The latest quarterly result isn't in the data. Check the last quarter before buying.");
+      else if (q.yoy != null && q.yoy < 0) risk.push(`Latest quarter's profit fell ${P(-q.yoy)} on a year earlier.`);
+      else if (q.yoy == null && q.run != null && q.run < 0) risk.push(`Latest quarter's profit (${cr(q.ni)}) is ${P(-q.run)} below last year's average quarter.`);
+      if (c.down_years > 0) risk.push(`Profit fell in ${c.down_years} of the last 3 years: growth isn't steady.`);
+      if (!c.fin && c.de >= 0.5) risk.push(`Debt is ${P(c.de)} of equity.`);
+      if (!c.fin && c.debt && c.debt[3] > 1.5 * c.debt[0] && c.debt[3] > 100) risk.push(`Debt rose from ${cr(c.debt[0])} to ${cr(c.debt[3])} in 3 years.`);
+      if (!c.fin && c.cash < 0.8) risk.push(`Only ${P(c.cash)} of profit came in as cash over 3 years.`);
+      if (c.fin) risk.push("Lender / financial company: bad-loan levels and capital aren't covered by this screen. Check them.");
+      if (rel != null && rel > 1.2) risk.push(`Valued above its industry: P/E ${pe.toFixed(1)} vs ${indPe.toFixed(1)}.`);
+      if (pe > 45) risk.push(`High P/E (${pe.toFixed(1)}): little room for disappointment.`);
+      if (c.r1y != null && c.r1y > 1) risk.push(`Price is already up ${P(c.r1y)} in a year: some of the growth may be priced in.`);
+      if (dF != null && dF <= -0.5) risk.push(`Foreign institutions cut their stake by ${(-dF).toFixed(2)} pts (${h.q}).`);
+      if (dD != null && dD <= -0.5) risk.push(`Domestic institutions cut their stake by ${(-dD).toFixed(2)} pts (${h.q}).`);
+      if (dP != null && dP <= -0.5) risk.push(`Promoters sold: their stake fell ${(-dP).toFixed(2)} pts to ${h.prom.toFixed(2)}%.`);
+      if (h && h.pledge > 0) risk.push(`Promoters have pledged ${h.pledge.toFixed(1)}% of their shares (forced selling if the price falls).`);
+      row.why = why; row.risk = risk;
+      (row.tier ? out.picks : out.low).push(row);
+    }
+    out.picks.sort((a, b) => b.score - a.score);
+    out.pricey.sort((a, b) => b.ni_cagr - a.ni_cagr);
+    return out;
+  };
+
+  /** Funds worth a look: in each category, the best-ranked Direct plans (your "Rate my funds" weights)
+   *  that also beat the category's index over 5 and 3 years. fr = fundrank.json. */
+  A.FUND_METRICS = [["r5y", "5Y p.a."], ["r1y", "1Y"], ["r6m", "6M"], ["r3y", "3Y p.a."], ["excess", "vs index (3Y)"]];
+  A.fundPicks = function (fr, weights, missing, heldCodes = new Set(), per = 3) {
+    const F = fr.fields, ix = Object.fromEntries(F.map((f, i) => [f, i]));
+    return Object.keys(fr.cats).map((cat) => {
+      const b = fr.bench[cat] || {};
+      const all = fr.funds.filter((f) => f[ix.cat] === cat).map((f) => ({ code: f[ix.code], name: f[ix.name], plan: f[ix.plan], amc: fr.amcs[f[ix.amc]] || "",
+        r6m: f[ix.r6m], r1y: f[ix.r1y], r3y: f[ix.r3y], r5y: f[ix.r5y] }));
+      const heldHere = all.filter((r) => heldCodes.has(r.code));
+      const rows = all.filter((r) => r.plan === "D" && r.r5y != null);
+      rows.forEach((r) => { r.excess = r.r3y != null && b.r3y != null ? r.r3y - b.r3y : null; });
+      A.rankBy(rows, A.FUND_METRICS, weights, missing);
+      const ok = rows.filter((r) => b.r5y != null && b.r3y != null && r.r5y - b.r5y >= 0.015 && r.r3y - b.r3y >= 0.01);
+      const picks = ok.slice(0, per).map((r) => ({ ...r, n: rows.length, held: heldCodes.has(r.code),
+        why: [`#${r.pos} of ${rows.length} ${fr.cats[cat]} funds (Direct plans, 5+ years old) on your “Rate my funds” weights.`,
+          `5 years: ${P(r.r5y, 1)} a year vs ${P(b.r5y, 1)} for the ${b.name}, ${((r.r5y - b.r5y) * 100).toFixed(1)} pts a year better.`,
+          `3 years: ${P(r.r3y, 1)} a year vs ${P(b.r3y, 1)}.`, `1 year: ${P(r.r1y, 1)}.`] }));
+      return { cat, label: fr.cats[cat], bench: b, picks, n: rows.length, heldCount: heldHere.length,
+        heldNames: heldHere.map((r) => r.name) };
+    });
+  };
+
   g.Analytics = A;
 })(globalThis);
