@@ -14,17 +14,30 @@ const INDEX = {
 };
 const YAHOO = "https://query1.finance.yahoo.com/v8/finance/chart/";
 
+/** Second route: Android's own HTTP client, called directly (not through the WebView's fetch).
+ *  Used when fetch fails outright ("Failed to fetch"), which some phones' WebViews do. */
+async function nativeText(url, timeoutMs) {
+  const http = window.Capacitor?.Plugins?.CapacitorHttp;
+  if (!http) throw new Error("no native HTTP");
+  const r = await http.request({ url, method: "GET", headers: UA, responseType: "text", connectTimeout: Math.min(timeoutMs, 30000), readTimeout: timeoutMs });
+  if (r.status < 200 || r.status >= 300) throw new Error(`HTTP ${r.status}`);
+  return typeof r.data === "string" ? r.data : JSON.stringify(r.data);
+}
 async function text(url, timeoutMs = 60000) {
+  const host = new URL(url).hostname;
   const ctrl = new AbortController();
   const t = setTimeout(() => ctrl.abort(), timeoutMs);
+  let first;
   try {
     const r = await fetch(url, { headers: UA, signal: ctrl.signal });
-    if (!r.ok) throw new Error(`${new URL(url).hostname}: HTTP ${r.status}`);
+    if (!r.ok) throw new Error(`${host}: HTTP ${r.status}`);
     return await r.text();
   } catch (e) {
-    if (e.name === "AbortError") throw new Error(`${new URL(url).hostname}: timed out`);
-    throw e.message?.includes(new URL(url).hostname) ? e : new Error(`${new URL(url).hostname}: ${e.message || e}`);
+    first = e.name === "AbortError" ? "timed out" : (e.message || String(e)).replace(`${host}: `, "");
+    if (/^HTTP \d/.test(first)) throw new Error(`${host}: ${first}`);
   } finally { clearTimeout(t); }
+  try { return await nativeText(url, timeoutMs); }
+  catch (e2) { throw new Error(`${host}: ${first}; direct: ${e2.message || e2}`); }
 }
 async function json(url) { return JSON.parse(await text(url, 30000)); }
 
