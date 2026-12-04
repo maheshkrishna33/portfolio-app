@@ -17,14 +17,14 @@ permissions:
   contents: read
   pages: write
   id-token: write
-
-concurrency:
-  group: pages
-  cancel-in-progress: false
+  actions: write   # lets the "next" job start this workflow again (see below)
 
 jobs:
   build-deploy:
     runs-on: ubuntu-latest
+    concurrency:
+      group: pages
+      cancel-in-progress: false
     environment:
       name: github-pages
       url: ${{ steps.deploy1.outputs.page_url || steps.deployment.outputs.page_url }}
@@ -78,3 +78,30 @@ jobs:
       - id: deployment
         if: steps.deploy1.outcome == 'failure'
         uses: actions/deploy-pages@v4
+
+  # GitHub starts the scheduled runs above hours late or not at all (often just one run a day,
+  # after midnight). So whichever run comes first keeps the evening going itself: until AMFI has
+  # (almost) every fund's NAV for the day, wait 15 min and start this workflow again.
+  next:
+    needs: build-deploy
+    if: always()
+    runs-on: ubuntu-latest
+    concurrency:
+      group: nav-next
+      cancel-in-progress: true
+    timeout-minutes: 330
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: tools
+      - run: pip install requests
+      - name: Wait, then run again if today's NAVs aren't all out
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          s=$(python tools/nav_next.py)
+          echo "wait ${s}s"
+          if [ "$s" -gt 0 ]; then
+            sleep "$s"
+            gh workflow run daily-data.yml -R "${{ github.repository }}" --ref main
+          fi
