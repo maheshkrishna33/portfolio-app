@@ -558,7 +558,7 @@ async function renderGrowth() {
 // ---------------------------------------------------------------- Insights: Monthly / Exposure / Ratings
 async function renderInsights() {
   await loadPortfolio();
-  view.innerHTML = `<div class="seg wrap" id="seg">${[["health", "Health"], ["performance", "Performance"], ["goals", "Goals"], ["monthly", "Monthly"], ["exposure", "Exposure"], ["ratings", "Fund rating"], ["topfunds", "Top funds"], ["stockrate", "Rate stocks"], ["watchlist", "Watchlist"], ["suggestions", "Suggestions"]].map(([k, l]) => `<button class="${S.seg === k ? "on" : ""}" data-s="${k}">${l}</button>`).join("")}</div><div id="ins"></div>`;
+  view.innerHTML = `<div class="seg wrap" id="seg">${[["health", "Health"], ["performance", "Performance"], ["goals", "Goals"], ["monthly", "Monthly"], ["exposure", "Exposure"], ["ratings", "Fund rating"], ["topfunds", "Top funds"], ["stockrate", "Rate stocks"], ["watchlist", "Watchlist"], ["suggestions", "Suggestions"], ["activity", "Activity"]].map(([k, l]) => `<button class="${S.seg === k ? "on" : ""}" data-s="${k}">${l}</button>`).join("")}</div><div id="ins"></div>`;
   $("#seg").addEventListener("click", (e) => { const b = e.target.closest("button"); if (b) { S.seg = b.dataset.s; renderInsights(); } });
   const el = $("#ins");
   const AV = globalThis.AnalyticsView;
@@ -568,6 +568,7 @@ async function renderInsights() {
   else if (S.seg === "goals") await guard(AV.goals);
   else if (S.seg === "watchlist") await guard(AV.watchlist);
   else if (S.seg === "suggestions") await guard(AV.suggestions);
+  else if (S.seg === "activity") await guard(AV.activity);
   else if (S.seg === "monthly") await renderMonthly(el);
   else if (S.seg === "exposure") await renderExposure(el);
   else if (S.seg === "topfunds") await renderTopFunds(el);
@@ -609,6 +610,8 @@ const AN_AD = {
   shareholding: mk.NATIVE ? (syms) => feat.suggestHoldings(syms) : null,
   fundRank: () => feat.marketFunds(),
   fundWeights: () => ({ weights: S.weights, missing: S.missing }),
+  deleteTxn: async (id) => { await data.backupNow("before-delete"); await data.deleteTransaction(id); await mk.applyPrices(); syncNavWatch(); },
+  backupWhere: "More › Backups",
   get alertsNote() { return mk.NATIVE ? "Alerts are checked when you open the app or tap ↻." : "Alerts are checked when you open the app or tap ↻ (allow notifications in More › Settings)."; },
 };
 
@@ -989,7 +992,7 @@ async function openAlerts(focusId) {
 
 async function openBackups() {
   const list = await data.listBackups();
-  const tags = { daily: "Daily", "before-import": "Before import", "before-restore": "Before restore", manual: "Manual" };
+  const tags = { daily: "Daily", "before-import": "Before import", "before-restore": "Before restore", "before-delete": "Before deleting a transaction", manual: "Manual" };
   openSheet("Backups", `<div class="card"><p class="small">A copy is saved on this phone every day you open the app (last 30 kept) and before every import or restore.
     For safety off the phone, use More › Save backup file.</p><button class="btn block" id="bNow">Back up now</button></div>
     <div class="card">${list.map((x) => `<div class="kv"><span>${esc(x.ts)}<br><span class="muted small">${tags[x.tag] || x.tag} · ${x.count} transactions</span></span><button class="btn small" data-r="${x.id}">Restore</button></div>`).join("") || `<p class="muted">No backups yet.</p>`}</div>`,

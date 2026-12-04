@@ -519,5 +519,41 @@
     });
   };
 
+  // ------------------------------------------------------------ activity (latest transactions)
+  /** Every transaction of every holding (incl. sold ones), newest first, labelled by what it did:
+   *  new = first buy · add = bought more · re = bought again after selling everything · bonus = free units (price 0)
+   *  part = sold some · exit = sold everything. Units before/after, average cost after (FIFO, like the
+   *  holdings screen) and the gain booked on each sale are included. */
+  A.ACT_LABEL = { new: "New holding", add: "Added units", re: "Bought again", bonus: "Bonus / free units", part: "Sold some units", exit: "Sold all units" };
+  A.activity = function (holdings) {
+    const out = [], E = 1e-9;
+    for (const h of holdings) {
+      const ts = [...(h.transactions || [])].sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : a.id - b.id));
+      const lots = [];
+      let units = 0, ever = false;
+      for (const t of ts) {
+        const before = units;
+        let act, gain = null;
+        if (t.type === "BUY") {
+          act = !(t.price > 0) ? "bonus" : before > E ? "add" : ever ? "re" : "new";
+          lots.push({ u: t.units, p: t.price }); units += t.units; ever = true;
+        } else {
+          let rem = t.units; gain = 0;
+          while (rem > E && lots.length) {
+            const l = lots[0], k = Math.min(l.u, rem);
+            gain += k * (t.price - l.p); l.u -= k; rem -= k;
+            if (l.u <= E) lots.shift();
+          }
+          units = Math.max(0, before - t.units);
+          act = units <= 1e-6 ? "exit" : "part";
+        }
+        const inv = lots.reduce((s, l) => s + l.u * l.p, 0);
+        out.push({ id: t.id, hid: h.id, name: h.name, kind: h.kind, account: t.account, date: t.date, type: t.type, act,
+          units: t.units, price: t.price, amount: t.units * t.price, before, after: units, avgAfter: units > 1e-6 ? inv / units : null, gain, note: t.note || "" });
+      }
+    }
+    return out.sort((a, b) => (a.date < b.date ? 1 : a.date > b.date ? -1 : b.id - a.id));
+  };
+
   g.Analytics = A;
 })(globalThis);

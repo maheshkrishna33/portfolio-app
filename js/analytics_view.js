@@ -425,5 +425,71 @@
     }
   };
 
+  // ------------------------------------------------------------ Activity (latest transactions)
+  //   ad.portfolio()          -> holdings incl. sold ones, each with .transactions
+  //   ad.deleteTxn(id)        -> deletes one transaction (each app saves a backup first)
+  const MON = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+  const dLong = (d) => { const [y, m, dd] = String(d).split("-"); return `${+dd} ${MON[+m - 1]} ${y}`; };
+  const fu = (v, kind) => (v == null ? "—" : v.toLocaleString("en-IN", { maximumFractionDigits: kind === "mf" ? 3 : 2 }));
+  const fp = (v) => (v == null ? "—" : "₹" + v.toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: v < 100 ? 4 : 2 }));
+  const ACT_CLS = { new: "buy", add: "buy", re: "buy", bonus: "buy", part: "sell", exit: "sell" };
+  V.activity = async function (el, ad) {
+    el.innerHTML = `<div class="an-card muted">Loading your transactions…</div>`;
+    const all = A().activity((await ad.portfolio()).holdings);
+    const st = { ...{ period: "30", side: "all", kind: "all", q: "" }, ...ls.get("an.act", {}) };
+    const save = () => ls.set("an.act", { period: st.period, side: st.side, kind: st.kind });
+    const PER = [["7", "7 days"], ["30", "30 days"], ["90", "3 months"], ["365", "1 year"], ["all", "All"]];
+    const draw = () => {
+      const from = st.period === "all" ? "" : new Date(Date.parse(ad.today) - (+st.period - 1) * 864e5).toISOString().slice(0, 10);
+      const q = st.q.trim().toLowerCase();
+      const rows = all.filter((r) => r.date >= from && (st.kind === "all" || r.kind === st.kind)
+        && (st.side === "all" || (st.side === "buy" ? r.type === "BUY" : r.type === "SELL")) && (!q || r.name.toLowerCase().includes(q)));
+      const buys = rows.filter((r) => r.type === "BUY"), sells = rows.filter((r) => r.type === "SELL");
+      const sum = (l, f) => l.reduce((s, r) => s + f(r), 0);
+      const cnt = (a) => new Set(rows.filter((r) => r.act === a).map((r) => r.hid)).size;
+      const latest = all.find((r) => (st.kind === "all" || r.kind === st.kind) && (!q || r.name.toLowerCase().includes(q)));
+      const days = [...new Set(rows.map((r) => r.date))];
+      const rowHtml = (r) => `<div class="an-act">
+          <span class="an-tag ${ACT_CLS[r.act]}">${A().ACT_LABEL[r.act]}</span>
+          <div class="an-act-main"><b>${nm(r.name)}</b><small>${r.kind === "mf" ? "Fund" : "Stock"} · ${esc(r.account)}${r.note ? ` · ${esc(r.note)}` : ""}</small>
+            <div class="an-act-line">${r.type === "BUY" ? "+" : "−"}${fu(r.units, r.kind)} units @ ${fp(r.price)} = <b>${inr(r.amount)}</b></div>
+            <small>Units ${fu(r.before, r.kind)} → ${fu(r.after, r.kind)}${r.avgAfter != null ? ` · avg cost now ${fp(r.avgAfter)}` : ""}${r.gain != null ? ` · <span class="${cls(r.gain)}">${signed(r.gain)} ${r.gain >= 0 ? "profit" : "loss"} booked</span>` : ""}</small></div>
+          <button class="an-btn an-del" data-del="${r.id}" title="Delete this transaction">Delete</button></div>`;
+      el.innerHTML = `<div class="an-card"><div class="an-h"><h3>Latest activity</h3><span class="muted">${all.length} transactions in all</span></div>
+          <div class="an-ctl an-chips" id="actPer">${PER.map(([k, l]) => `<button class="${st.period === k ? "on" : ""}" data-p="${k}">${l}</button>`).join("")}</div>
+          <div class="an-ctl"><label><select id="actSide"><option value="all">Bought &amp; sold</option><option value="buy" ${st.side === "buy" ? "selected" : ""}>Only bought</option><option value="sell" ${st.side === "sell" ? "selected" : ""}>Only sold</option></select></label>
+            <label><select id="actKind"><option value="all">Funds &amp; stocks</option><option value="mf" ${st.kind === "mf" ? "selected" : ""}>Only funds</option><option value="stock" ${st.kind === "stock" ? "selected" : ""}>Only stocks</option></select></label>
+            <label><input type="search" id="actQ" placeholder="Search name" value="${esc(st.q)}"></label></div>
+          ${rows.length ? `<div class="an-kv"><span>Bought</span><b class="up">${short(sum(buys, (r) => r.amount))}<small> · ${buys.length}</small></b>
+            <span>Sold</span><b class="down">${short(sum(sells, (r) => r.amount))}<small> · ${sells.length}</small></b>
+            <span>Net put in</span><b>${short(sum(buys, (r) => r.amount) - sum(sells, (r) => r.amount))}</b>
+            <span>Profit booked</span><b class="${cls(sum(sells, (r) => r.gain || 0))}">${sells.length ? signed(sum(sells, (r) => r.gain || 0)) : "—"}</b></div>
+          <p class="an-note">${[["new", "new holding"], ["add", "added to"], ["re", "bought again"], ["part", "partly sold"], ["exit", "fully sold"]].map(([a, l]) => [cnt(a), l]).filter(([n]) => n).map(([n, l]) => `${n} ${l}`).join(" · ")}</p>` : ""}
+        </div>
+        ${rows.length ? days.map((d) => `<div class="an-card"><h4 class="an-day">${dLong(d)}</h4>${rows.filter((r) => r.date === d).map(rowHtml).join("")}</div>`).join("")
+          : `<div class="an-card"><p>No transactions${st.period === "all" ? "" : ` in the last ${PER.find(([k]) => k === st.period)[1]}`}${st.side !== "all" || st.kind !== "all" || q ? " with these filters" : ""}.</p>
+            ${latest && st.period !== "all" ? `<p class="an-note">The latest one was on ${dLong(latest.date)} (${nm(latest.name)}). <button class="an-btn" id="actAll">Show all</button></p>` : ""}</div>`}
+        <div class="an-card"><p class="an-note"><b>Delete</b> is for entries that didn't actually happen, like a failed SIP instalment or a cancelled order. Units, average cost and returns are recalculated straight away.
+          A backup is saved before each delete, so you can get it back from ${esc(ad.backupWhere || "Backups")}. To change the units or price instead, open the holding and edit the transaction.</p></div>`;
+      const $ = (s) => el.querySelector(s);
+      $("#actPer").addEventListener("click", (e) => { const b = e.target.closest("button"); if (b) { st.period = b.dataset.p; save(); draw(); } });
+      $("#actSide").addEventListener("change", (e) => { st.side = e.target.value; save(); draw(); });
+      $("#actKind").addEventListener("change", (e) => { st.kind = e.target.value; save(); draw(); });
+      $("#actQ").addEventListener("change", (e) => { st.q = e.target.value; draw(); });
+      $("#actAll")?.addEventListener("click", () => { st.period = "all"; save(); draw(); });
+      el.querySelectorAll("[data-del]").forEach((b) => b.addEventListener("click", async () => {
+        const r = all.find((x) => x.id === +b.dataset.del);
+        if (!r) return;
+        const last = !all.some((x) => x.hid === r.hid && x.id !== r.id);
+        if (!confirm(`Delete this transaction?\n\n${String(r.name).split(" - ")[0]}\n${r.type === "BUY" ? "Bought" : "Sold"} ${fu(r.units, r.kind)} units @ ${fp(r.price)} on ${dLong(r.date)} (${inr(r.amount)}, ${r.account})` +
+          `\n\n${last ? "It's the only transaction for this holding, so the holding is removed too.\n\n" : ""}A backup is saved first.`)) return;
+        b.disabled = true; b.textContent = "Deleting…";
+        try { await ad.deleteTxn(r.id); ad.toast("Transaction deleted"); await V.activity(el, ad); }
+        catch (e) { b.disabled = false; b.textContent = "Delete"; ad.toast(e.message || String(e)); }
+      }));
+    };
+    draw();
+  };
+
   g.AnalyticsView = V;
 })(globalThis);
